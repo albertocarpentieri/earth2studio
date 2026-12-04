@@ -55,6 +55,7 @@ from .mrms import MRMSLexicon
 from .ncar import NCAR_ERA5Lexicon
 from .nclimgrid import NClimGridLexicon
 from .nnja import NNJAObsConvLexicon, NNJAObsSatLexicon, NNJAObsSatwndLexicon
+from .nws import NWS_METARLexicon
 from .opera import OPERALexicon
 from .planetary_computer import (
     PlanetaryComputerECMWFOpenDataIFSLexicon,

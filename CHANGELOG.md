@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lightweight environment of their own; all units metric.
 - `NomadsGDASObsConv(dump="gfs")` reads the early-cutoff GFS observation dump, posted
   about 3 h after the cycle time instead of about 6 h for the GDAS dump.
+- `NWS_METAR` data source: near-real-time METAR surface reports from the NOAA/NWS
+  text feed, in the `NomadsGDASObsConv` format with an `arrival_time` column.
 
 ### Changed
 
