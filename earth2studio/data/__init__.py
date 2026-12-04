@@ -58,6 +58,7 @@ from .earthmover import (
 from .ecmwf import AIFS_ENS_FX, AIFS_FX, IFS, IFS_ENS, IFS_ENS_FX, IFS_FX
 from .gdas import NomadsGDASObsConv
 from .gefs import GEFS_FX, GEFS_FX_721x1440
+from .geo_satwnd import GeoObsSatwnd
 from .gfs import GFS, GFS_FX
 from .ghcn import GHCNDaily, GHCNHourly
 from .goes import GOES

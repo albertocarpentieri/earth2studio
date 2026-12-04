@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lightweight environment of their own; all units metric.
 - `NomadsGDASObsConv(dump="gfs")` reads the early-cutoff GFS observation dump, posted
   about 3 h after the cycle time instead of about 6 h for the GDAS dump.
+- `GeoObsSatwnd` data source for near-real-time geostationary atmospheric motion
+  vectors: GOES-18/19 derived motion winds from the NOAA buckets and JMA Himawari and
+  EUMETSAT Meteosat-9/10 winds from the WMO WIS2 global cache, typed as in the GDAS
+  satwnd dump, with the file arrival time.
 
 ### Changed
 

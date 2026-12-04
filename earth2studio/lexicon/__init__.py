@@ -34,6 +34,7 @@ from .earthmover import (
 from .ecmwf import AIFSLexicon, IFSLexicon
 from .gdas import GDASObsConvLexicon
 from .gefs import GEFSLexicon, GEFSLexiconSel
+from .geo_satwnd import GeoObsSatwndLexicon
 from .gfs import GFSLexicon
 from .ghcn import GHCNDailyLexicon, GHCNHourlyLexicon
 from .goes import GOESLexicon
