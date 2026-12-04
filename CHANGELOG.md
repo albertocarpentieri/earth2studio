@@ -44,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   about 3 h after the cycle time instead of about 6 h for the GDAS dump.
 - Scorecard updates: a WeatherNext 2 scorecard, IFS analysis initial conditions, and a
   restructured docs page.
+- `NWS_METAR` data source: near-real-time METAR surface reports from the NOAA/NWS
+  text feed, in the `NomadsGDASObsConv` format with an `arrival_time` column.
 
 ### Changed
 
