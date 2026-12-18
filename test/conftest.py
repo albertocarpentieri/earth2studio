@@ -52,6 +52,7 @@ _TEST_DEPENDENCIES: dict[str, list[str]] = {
     "test/data/test_goes_glm.py": ["netCDF4"],
     "test/data/test_nnja.py": ["earth2bufr"],
     "test/data/test_wis2.py": ["earth2bufr"],
+    "test/data/test_wis2_gpsro.py": ["earth2bufr"],
     "test/data/test_ecmwf.py": ["data"],
     "test/data/test_cds.py": ["data"],
     "test/data/test_cams.py": ["data"],

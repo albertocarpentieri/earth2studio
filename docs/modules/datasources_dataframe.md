@@ -31,10 +31,12 @@ earth2studio.data.NNJAObsConv
 earth2studio.data.NNJAObsSat
 earth2studio.data.NNJAObsSatwnd
 earth2studio.data.NOAAGTSObsConv
+earth2studio.data.NOAAGTSObsGPSRO
 earth2studio.data.NomadsGDASObsConv
 earth2studio.data.RandomDataFrame
 earth2studio.data.UFSObsConv
 earth2studio.data.UFSObsSat
+earth2studio.data.WIS2ObsGPSRO
 {% endautosummary %}
 
 <!-- mkdocs-badges:end -->

@@ -69,6 +69,7 @@ from .samudrace import SamudrACELexicon
 from .ufs import GSIConventionalLexicon, GSISatelliteLexicon
 from .wb2 import WB2ClimatetologyLexicon, WB2Lexicon
 from .wis2 import WIS2ObsConvLexicon
+from .wis2_gpsro import WIS2ObsGPSROLexicon
 
 
 def __getattr__(name: str) -> type[object]:
