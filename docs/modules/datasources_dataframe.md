@@ -34,6 +34,7 @@ earth2studio.data.NomadsGDASObsConv
 earth2studio.data.RandomDataFrame
 earth2studio.data.UFSObsConv
 earth2studio.data.UFSObsSat
+earth2studio.data.WIS2Metar
 {% endautosummary %}
 
 <!-- mkdocs-badges:end -->

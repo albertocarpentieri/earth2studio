@@ -738,7 +738,7 @@ class _WIS2Base(ABC):
         for v in variables:
             if v not in self.LEXICON.VOCAB:
                 raise KeyError(v)
-        wide = _conv_stream_schema(variables, type(self).__name__)
+        wide = self._wide_schema(variables)
         full = self.SCHEMA if self._layout == "long" else wide
         output = resolve_output_schema(full, fields, class_name=type(self).__name__)
         if len(set(output.names)) != len(output):
@@ -864,8 +864,30 @@ class _WIS2Base(ABC):
             logger.info(f"[{self.SOURCE_ID}] returned {len(frame)} rows")
         return frame
 
+    def _wide_schema(self, variables: list[str]) -> pa.Schema:
+        """Wide output schema of ``variables``."""
+        return _conv_stream_schema(variables, type(self).__name__)
+
+    def _topics(self) -> tuple[str, ...]:
+        """Topic prefixes searched, one index query per prefix."""
+        return (self.topic,)
+
     async def _records(
         self, client: aiohttp.ClientSession, lower: pd.Timestamp, upper: pd.Timestamp
+    ) -> list[dict[str, Any]]:
+        """Notifications published in ``[lower, upper]`` under every topic prefix."""
+        records: dict[str, dict[str, Any]] = {}
+        for topic in self._topics():
+            for notice in await self._topic_records(client, lower, upper, topic):
+                records[_notice_key(notice)] = notice
+        return list(records.values())
+
+    async def _topic_records(
+        self,
+        client: aiohttp.ClientSession,
+        lower: pd.Timestamp,
+        upper: pd.Timestamp,
+        topic: str,
     ) -> list[dict[str, Any]]:
         """Page bounded publication intervals, splitting Elasticsearch's 10k cap."""
         pending = [(lower, upper)]
@@ -879,7 +901,7 @@ class _WIS2Base(ABC):
                 "f": "json",
                 "limit": _INDEX_PAGE_SIZE,
                 "datetime": f"{start:%Y-%m-%dT%H:%M:%SZ}/{end:%Y-%m-%dT%H:%M:%SZ}",
-                "topic": self.topic,
+                "topic": topic,
                 "sortby": "pubtime",
             }
             url = self.BASE_URL

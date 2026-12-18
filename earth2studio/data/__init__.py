@@ -105,6 +105,7 @@ from .utils import (
 )
 from .wb2 import WB2ERA5, WB2Climatology, WB2ERA5_32x64, WB2ERA5_121x240
 from .wis2 import WIS2Marine, WIS2ObsConv, WIS2Synop, WIS2Temp
+from .wis2_metar import WIS2Metar
 from .xr import (
     DataArrayDirectory,
     DataArrayFile,

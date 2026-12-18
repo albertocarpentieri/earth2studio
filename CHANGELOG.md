@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `WIS2Metar` data source: global METAR and SPECI reports of the GTS through WMO
+  WIS2 (SA/SP bulletins relayed by the GTS-to-WIS2 gateways), building on the WIS2
+  sources, as PrepBUFR types 187/287 rows in the NCEP conventional schema.
 - `Pipeline` lead-time reductions per stream, such as weekly means with `LeadWindow`.
 - `earth2studio.run.stored_coords` returns the coordinates a `Pipeline` will store
   for each stream, so a scorer or verification store can be set up before the
