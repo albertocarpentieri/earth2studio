@@ -358,7 +358,8 @@ class WIS2ObsGPSRO(_WIS2Base):
     Warning
     -------
     The global cache keeps a few days of data. A (-3 h, +3 h) window holds about
-    5,000 occultations (40-60 MB of BUFR).
+    2,200 occultations; with every cache copy and non-RO bulletin of the JMA
+    gateway topic, fetching it reads a few thousand files (about 10 minutes cold).
 
     Note
     ----
