@@ -651,6 +651,12 @@ class NOAAGTSObsConv:
                         return list(records.values())
                 offset += 40 * width
 
+        groups = await _gather([scan(f) for f in self._index_filters()])
+        return list({r["s3_obj"]: r for group in groups for r in group}.values())
+
+    @classmethod
+    def _index_filters(cls) -> list[dict[str, str]]:
+        """Exact property filters of the index scans, one scan per filter."""
         # NOAA supports exact property filters, not prefix/range predicates.
         # Enumerate conventional IU subtypes instead of downloading satellite pages.
         filters = [{"t1t2": family} for family in ("IS", "IO")]
@@ -659,8 +665,7 @@ class NOAAGTSObsConv:
             for a in "APSDK"
             for b in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         ]
-        groups = await _gather([scan(f) for f in filters])
-        return list({r["s3_obj"]: r for group in groups for r in group}.values())
+        return filters
 
     def _decode(self, path: str | Path) -> list[dict[str, Any]]:
         default_decode_threads()

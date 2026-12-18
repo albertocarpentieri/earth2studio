@@ -55,3 +55,48 @@ class NOAAGTSObsConvLexicon(metaclass=LexiconType):
             Decoder route and modifier; conversion occurs during decoding.
         """
         return cls.VOCAB[val], lambda value: value
+
+
+class NOAAGTSMetarLexicon(metaclass=LexiconType):
+    """METAR/SPECI reports of the incoming NOAA GTS feed in SI units.
+
+    The NNJA conventional labels, derived from the METAR groups:
+
+    - ``t``: dry-bulb temperature from ``TT/TdTd``, refined by the ``Tsnnnsnnn``
+      remark when present (K), not NCEP virtual temperature
+    - ``q``: specific humidity from the dew point at the station pressure, NCEP
+      Tetens constants (kg/kg)
+    - ``pres``: station pressure from the altimeter setting (``Annnn``/``Qnnnn``)
+      and the station elevation, or from the ``SLPnnn`` remark without an
+      altimeter group (Pa)
+    - ``u``, ``v``: wind group ``dddff(Gff)KT|MPS|KMH`` (m/s)
+
+    Note
+    ----
+    - https://wis2node.globaldata.nws.noaa.gov/collections/gtsdata
+    - https://www.weather.gov/media/wrh/mesowest/metar_decode_key.pdf
+    """
+
+    VOCAB = {
+        "t": "metar::temperature",
+        "q": "metar::dewpoint",
+        "u": "metar::wind",
+        "v": "metar::wind",
+        "pres": "metar::altimeter",
+    }
+
+    @classmethod
+    def get_item(cls, val: str) -> tuple[str, Callable[[Any], Any]]:
+        """Return the METAR group and identity SI-unit modifier.
+
+        Parameters
+        ----------
+        val : str
+            Earth2Studio variable name.
+
+        Returns
+        -------
+        tuple[str, Callable]
+            METAR group and modifier; conversion occurs during decoding.
+        """
+        return cls.VOCAB[val], lambda value: value
