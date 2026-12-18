@@ -18,6 +18,7 @@ import asyncio
 import pathlib
 import shutil
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -416,3 +417,30 @@ def test_nomads_gdas_lexicon_modifiers():
     for var in GDASObsConvLexicon.VOCAB:
         _, modifier = GDASObsConvLexicon.get_item(var)
         assert modifier(frame) is frame
+
+
+@pytest.mark.parametrize("original_event", [None, False, True])
+@pytest.mark.parametrize("route", ["prepbufr", "gpsro"])
+def test_nomads_gdas_original_event(original_event, route):
+    kwargs = {} if original_event is None else {"original_event": original_event}
+    ds = NomadsGDASObsConv(cache=False, verbose=False, **kwargs)
+    task = SimpleNamespace(
+        route=route,
+        var_plan=("t",),
+        datetime_min=datetime(2026, 1, 1),
+        datetime_max=datetime(2026, 1, 2),
+    )
+    import earth2studio.data.gdas as gdas_mod
+
+    with (
+        patch.object(gdas_mod, "decode_prepbufr") as dp,
+        patch.object(gdas_mod, "decode_gpsro") as dg,
+    ):
+        ds._decode_file("/x", task)
+    if route == "gpsro":
+        dg.assert_called_once()
+        assert "original_event" not in dg.call_args.kwargs
+        dp.assert_not_called()
+    else:
+        dp.assert_called_once()
+        assert dp.call_args.kwargs["original_event"] is bool(original_event)

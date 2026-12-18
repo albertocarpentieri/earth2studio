@@ -129,6 +129,14 @@ class NomadsGDASObsConv:
         of the GDAS cycle, posted about 6 h after the cycle time. ``"gfs"`` is
         the early-cutoff dump of the GFS cycle, posted about 3 h after the cycle
         time with fewer late-arriving reports. By default "gdas".
+    original_event : bool, optional
+        Return each observation as first ingested (program code 1) instead of the
+        latest quality-controlled event, as :class:`NNJAObsConv` does. The
+        original event carries the reported dry-bulb temperature and original
+        quality marks, whereas the latest event can be a derived value (e.g.
+        virtual temperature on surface and marine reports) with a different
+        quality mark. Set ``True`` to match the conventions
+        :class:`earth2studio.models.da.HealDAv2` was trained on. By default False.
 
     Warning
     -------
@@ -168,10 +176,12 @@ class NomadsGDASObsConv:
         retries: int = 3,
         layout: Literal["long", "wide"] = _DEFAULT_LAYOUT,
         dump: Literal["gdas", "gfs"] = "gdas",
+        original_event: bool = False,
     ) -> None:
         if dump not in ("gdas", "gfs"):
             raise ValueError(f"dump must be 'gdas' or 'gfs', got {dump!r}")
         self._dump = dump
+        self._original_event = original_event
         self._tolerance_lower, self._tolerance_upper = normalize_time_tolerance(
             time_tolerance
         )
@@ -355,12 +365,14 @@ class NomadsGDASObsConv:
     def _decode_file(self, local_path: str, task: NCEPObsTask) -> pa.Table:
         """Decode a cached BUFR file dispatching by route."""
         decode = decode_gpsro if task.route == "gpsro" else decode_prepbufr
+        kw = {} if task.route == "gpsro" else {"original_event": self._original_event}
         return decode(
             local_path,
             list(task.var_plan),
             task.datetime_min,
             task.datetime_max,
             decode_workers=self._decode_workers,
+            **kw,
         )
 
     # ------------------------------------------------------------------
