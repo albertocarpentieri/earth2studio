@@ -42,6 +42,8 @@ from earth2studio.data.metop_mhs import (
     _parse_native_mhs,
 )
 from earth2studio.data.utils import radiance_to_bt
+from earth2studio.data.utils_eumetsat import antenna_temperature
+from earth2studio.data.utils_ncep import sat_wide_output_schema
 from earth2studio.lexicon import MetOpMHSLexicon
 
 
@@ -336,3 +338,71 @@ def test_parse_native_mhs_quality():
     df = _parse_native_mhs(data)
     assert len(df) == _NUM_FOVS * n_channels
     assert (df["quality"] == 42).all()
+
+
+@pytest.mark.parametrize("antenna", [False, True])
+def test_metop_mhs_call_mock_wide(tmp_path, antenna):
+    # Scans at 11:40 UTC (CDS day 9146, 42,000,000 ms)
+    published = datetime(2025, 1, 15, 12, 30)
+    products = []
+    for i, pub in enumerate([published + timedelta(hours=1), published]):
+        path = tmp_path / f"product_{i}.nat"
+        path.write_bytes(_build_native_file(n_scans=1))
+        products.append((str(path), pub))
+    with patch.object(MetOpMHS, "_download_products", return_value=products):
+        ds = MetOpMHS(
+            time_tolerance=timedelta(hours=1),
+            cache=False,
+            verbose=False,
+            layout="wide",
+            antenna_temperature=antenna,
+        )
+        df = ds(datetime(2025, 1, 15, 12), ["mhs"])
+
+    assert list(df.columns) == sat_wide_output_schema("mhs", ["mhs"], None).names
+    assert df.attrs["channels"] == {"mhs": [1, 2, 3, 4, 5]}
+    # One scan, returned once from the earliest-published product
+    assert len(df) == _NUM_FOVS
+    assert (df["publication_time"] == np.datetime64(published, "ns")).all()
+    assert (df["time"].iloc[0]) == np.datetime64("2025-01-15T11:40", "ns")
+    assert sorted(df["scan_position"].unique()) == list(range(1, 91))
+    obs = np.stack(df["observation_mhs"].to_numpy())
+    assert obs.shape == (_NUM_FOVS, _NUM_CHANNELS)
+    brightness = _parse_native_mhs(_build_native_file(n_scans=1))
+    brightness = brightness.groupby("sensor_index")["observation"].first().to_numpy()
+    if antenna:
+        assert (obs < brightness[None, :]).all()
+    else:
+        np.testing.assert_allclose(
+            obs, np.broadcast_to(brightness, obs.shape), rtol=1e-6
+        )
+
+
+def test_metop_mhs_search_tolerance(tmp_path):
+    path = tmp_path / "product.nat"
+    path.write_bytes(_build_native_file(n_scans=1))
+    products = [(str(path), datetime(2025, 1, 15, 12, 30))]
+    with patch.object(MetOpMHS, "_download_products", return_value=products):
+        ds = MetOpMHS(
+            time_tolerance=timedelta(hours=1),
+            cache=False,
+            verbose=False,
+            search_tolerance=(timedelta(hours=-6), timedelta(minutes=15)),
+        )
+        assert ds(datetime(2025, 1, 15, 12), ["mhs"]).empty
+        ds = MetOpMHS(
+            time_tolerance=timedelta(hours=1),
+            cache=False,
+            verbose=False,
+            search_tolerance=(timedelta(hours=-6), timedelta(hours=1)),
+        )
+        df = ds(datetime(2025, 1, 15, 12), ["mhs"])
+        assert len(df) == _NUM_FOVS * _NUM_CHANNELS
+        assert sorted(df["scan_position"].unique()) == list(range(1, 91))
+
+
+def test_metop_mhs_antenna_temperature():
+    bt = np.full((2, _NUM_CHANNELS), 250.0)
+    for satellite in ("metop-b", "metop-c"):
+        ta = antenna_temperature(bt, "mhs", satellite, np.array([1, 90]))
+        assert ((bt - ta) > 0.0).all() and ((bt - ta) < 3.0).all()

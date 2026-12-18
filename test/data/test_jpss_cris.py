@@ -16,7 +16,7 @@
 
 import pathlib
 import shutil
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import h5py
@@ -911,3 +911,123 @@ def test_jpss_cris_granule_key():
     # Different orbit → different key
     sdr2 = "SCRIF_j01_d20250101_t0000391_e0000392_b99999_c20250101010000_oebc_ops.h5"
     assert JPSS_CRIS._granule_key(sdr) != JPSS_CRIS._granule_key(sdr2)
+
+
+def test_jpss_cris_call_mock_wide(tmp_path):
+    """Wide layout: one row per footprint in the NNJA wide CrIS layout."""
+    from earth2studio.data.utils_ncep import SAT_CHANNELS, sat_wide_output_schema
+
+    n_scan, n_for, n_fov = 2, 4, 9
+    sdr_file = tmp_path / "SCRIF_j02.h5"
+    geo_file = tmp_path / "GCRSO_j02.h5"
+    _make_mock_hdf5_pair(str(sdr_file), str(geo_file), n_scan, n_for, n_fov)
+    with h5py.File(sdr_file, "a") as sdr:
+        group = sdr["All_Data/CrIS-FS-SDR_All"]
+        qf3 = np.zeros((n_scan, n_for, n_fov, 3), dtype=np.uint8)
+        qf3[0, 0, 0, 2] = 2  # SW band of the first footprint invalid
+        del group["QF3_CRISSDR"]
+        group.create_dataset("QF3_CRISSDR", data=qf3)
+        group.create_dataset(
+            "QF4_CRISSDR", data=np.ones((n_scan, n_for, n_fov, 3), dtype=np.uint8)
+        )
+
+    published = datetime(2024, 6, 1, 12, 35)
+    mock_task = MagicMock(
+        sdr_uri="s3://noaa-nesdis-n21-pds/CrIS-FS-SDR/2024/06/01/SCRIF_j02.h5",
+        geo_uri="s3://noaa-nesdis-n21-pds/CrIS-SDR-GEO/2024/06/01/GCRSO_j02.h5",
+        datetime_min=datetime(2024, 6, 1, 11, 0),
+        datetime_max=datetime(2024, 6, 1, 13, 0),
+        satellite="n21",
+        variable="cris",
+        modifier=lambda x: x,
+        publication_time=published,
+    )
+
+    def fake_cache_path(self, s3_uri):
+        return str(geo_file) if "GEO" in s3_uri else str(sdr_file)
+
+    with (
+        patch.object(JPSS_CRIS, "_fetch_remote_file", return_value=None),
+        patch.object(JPSS_CRIS, "_cache_path", fake_cache_path),
+        patch.object(JPSS_CRIS, "_create_tasks", return_value=[mock_task]),
+    ):
+        ds = JPSS_CRIS(satellites=["n21"], cache=False, verbose=False, layout="wide")
+        df = ds(datetime(2024, 6, 1, 12), ["cris"])
+
+    channels = sorted(SAT_CHANNELS["cris"])
+    assert list(df.columns) == (
+        sat_wide_output_schema("cris", ["cris"], channels).names
+    )
+    assert df.attrs["channels"] == {"cris": channels}
+    assert len(df) == n_scan * n_for * n_fov
+    obs = np.stack(df["observation_cris"].to_numpy())
+    assert obs.shape == (len(df), len(channels)) and np.isfinite(obs).all()
+    assert set(df["scan_position"]) == set(range(1, n_for + 1))
+    assert set(df["detector"]) == set(range(1, n_fov + 1))
+    assert (df["publication_time"] == np.datetime64(published, "ns")).all()
+    assert (df["scan_quality"] == 0).all()
+    # NFQF: bit 10 from QF4 bit 0, bits 14-15 the QF3 SDR quality of the band
+    quality = np.stack(df["quality"].to_numpy())
+    first = (
+        (df["scan_line"] == 1) & (df["scan_position"] == 1) & (df["detector"] == 1)
+    ).to_numpy()
+    sw = np.asarray(channels) > 1578
+    assert (quality[~first] == 1 << 10).all()
+    assert (quality[first][:, ~sw] == 1 << 10).all()
+    assert (quality[first][:, sw] == (1 << 10) | (2 << 14)).all()
+
+
+def test_jpss_cris_wide_requires_apodize():
+    with pytest.raises(ValueError):
+        JPSS_CRIS(layout="wide", apodize=False)
+
+
+class _FakeModifiedCrISStore(_FakeCrISStore):
+    """Fake store that also reports S3 LastModified times."""
+
+    def __init__(self, sdr_files, geo_files, modified):
+        super().__init__(sdr_files, geo_files)
+        self.modified = modified
+
+    def list_async(self, prefix=None, **kwargs):
+        async def _gen():
+            files = (
+                self.sdr_files
+                if prefix.startswith("CrIS-FS-SDR/")
+                else self.geo_files if prefix.startswith("CrIS-SDR-GEO/") else []
+            )
+            yield [
+                {
+                    "path": prefix + f,
+                    "last_modified": self.modified[f].replace(tzinfo=timezone.utc),
+                }
+                for f in files
+            ]
+
+        return _gen()
+
+
+@pytest.mark.timeout(15)
+def test_jpss_cris_create_tasks_search_tolerance():
+    """A granule is available once both its SDR and GEO files are published."""
+    import asyncio
+
+    granule = "j01_d20240601_t1200000_e1200320_b12345"
+    sdr = f"SCRIF_{granule}_c20240601130000_oebc_ops.h5"
+    geo = f"GCRSO_{granule}_c20240601130099_oebc_ops.h5"
+    modified = {sdr: datetime(2024, 6, 1, 12, 30), geo: datetime(2024, 6, 1, 12, 40)}
+    for upper, expected in [(timedelta(minutes=45), 1), (timedelta(minutes=35), 0)]:
+        ds = JPSS_CRIS(
+            satellites=["n20"],
+            time_tolerance=timedelta(minutes=10),
+            cache=False,
+            verbose=False,
+            search_tolerance=(timedelta(hours=-1), upper),
+        )
+        ds.stores = {
+            "noaa-nesdis-n20-pds": _FakeModifiedCrISStore([sdr], [geo], modified)
+        }
+        tasks = asyncio.run(ds._create_tasks([datetime(2024, 6, 1, 12)], ["cris"]))
+        assert len(tasks) == expected
+        if tasks:
+            assert tasks[0].publication_time == modified[geo]

@@ -22,7 +22,9 @@ import pathlib
 import shutil
 import struct
 import uuid
-from datetime import datetime, timedelta
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -34,6 +36,23 @@ from earth2studio.data.utils import (
     datasource_cache_root,
     prep_data_inputs,
     radiance_to_bt,
+)
+from earth2studio.data.utils_eumetsat import (
+    antenna_temperature,
+    deduplicate_footprints,
+)
+from earth2studio.data.utils_ncep import (
+    PUBLICATION_TIME_FIELD,
+    _validate_layout,
+    published_in_window,
+    resolve_output_schema,
+    sat_wide_output_schema,
+    sat_wide_table,
+    search_bounds,
+    to_dataframe,
+)
+from earth2studio.data.utils_ncep import (
+    publication_ns as _publication_ns,
 )
 from earth2studio.lexicon import MetOpMHSLexicon
 from earth2studio.lexicon.base import E2STUDIO_SCHEMA
@@ -230,13 +249,11 @@ def _parse_sensing_time(mphr: dict[str, str]) -> tuple[datetime, datetime]:
     return start, end
 
 
-def _parse_native_mhs(data: bytes) -> pd.DataFrame:
-    """Parse an MHS Level 1B EPS native format file.
+def _parse_mhs_footprints(data: bytes) -> dict[str, Any] | None:
+    """Parse an MHS Level 1B EPS native file into per-footprint arrays.
 
-    Extracts MDR (Measurement Data Record) scan lines and converts
-    calibrated radiances to brightness temperatures.  Band correction
-    parameters (central wavenumber, intercept, slope) are read from the
-    GIADR-MHS-RADIANCE record embedded in each product file.
+    Band correction parameters (central wavenumber, intercept, slope) are read
+    from the GIADR-MHS-RADIANCE record embedded in each product file.
 
     Parameters
     ----------
@@ -245,23 +262,24 @@ def _parse_native_mhs(data: bytes) -> pd.DataFrame:
 
     Returns
     -------
-    pd.DataFrame
-        One row per (scan_line, FOV, channel) observation with columns:
-        time, class, lat, lon, elev, scan_angle, sensor_index, solza,
-        solaza, satellite_za, satellite_aza, quality, satellite,
-        observation, variable
+    dict[str, Any] | None
+        Footprint columns (``time``, ``lat``, ``lon``, ``elev``, ``scan_angle``,
+        ``scan_position``, ``scan_line``, ``solza``, ``solaza``, ``satellite_za``,
+        ``satellite_aza``, ``quality``), the ``(footprint, 5)`` brightness
+        temperatures under ``observation``, the channel ``wavenumber`` and the
+        ``satellite`` name; None when the file holds no scans
     """
     file_size = len(data)
     offset = 0
 
     # Step 1: Parse MPHR (first record)
     if file_size < _GRH_SIZE:
-        return pd.DataFrame()
+        return None
 
     rc, _, _, rec_size = _parse_grh(data, 0)
     if rc != _MPHR_RECORD_CLASS or rec_size > file_size:
         logger.warning("First record is not MPHR (class={})", rc)
-        return pd.DataFrame()
+        return None
 
     mphr = _parse_mphr(data[:rec_size])
 
@@ -291,7 +309,7 @@ def _parse_native_mhs(data: bytes) -> pd.DataFrame:
     n_scans = len(mdr_offsets)
     if n_scans == 0:
         logger.warning("No MDR records found in MHS file")
-        return pd.DataFrame()
+        return None
 
     # Use GIADR values if found, otherwise fall back to defaults
     wn = giadr_wavenumbers if giadr_wavenumbers is not None else _WAVENUMBERS
@@ -374,7 +392,6 @@ def _parse_native_mhs(data: bytes) -> pd.DataFrame:
     # Step 4: Convert radiances to brightness temperatures per channel
     # All 5 MHS channels are used
     valid_channels = list(range(1, MetOpMHSLexicon.MHS_NUM_CHANNELS + 1))
-    n_valid_channels = len(valid_channels)
 
     # Use channel-specific wavenumber and band correction (additive formula)
     wn_arr = wn if wn is not None else _WAVENUMBERS
@@ -391,58 +408,103 @@ def _parse_native_mhs(data: bytes) -> pd.DataFrame:
             correction_formula="additive",
         )
 
-    # Step 5: Build long-format DataFrame (one row per FOV × channel)
-    rows_per_channel = n_obs
-    total_rows = rows_per_channel * n_valid_channels
+    bt = np.stack([bt_arrays[ch] for ch in valid_channels], axis=1)
+    return {
+        "time": scan_times,
+        "lat": lats,
+        "lon": lons,
+        "elev": elevs,
+        "scan_angle": sat_za.copy(),  # scan angle ≈ sat zenith
+        "scan_position": np.tile(np.arange(1, _NUM_FOVS + 1, dtype=np.uint16), n_scans),
+        "scan_line": np.repeat(np.arange(1, n_scans + 1, dtype=np.uint32), _NUM_FOVS),
+        "solza": solar_za,
+        "solaza": solar_azi,
+        "satellite_za": sat_za,
+        "satellite_aza": sat_azi,
+        "quality": quality,
+        "observation": bt,
+        "wavenumber": np.asarray(wn_arr[: len(valid_channels)], dtype=np.float64),
+        "satellite": satellite,
+    }
 
-    all_times = np.tile(scan_times, n_valid_channels)
-    all_lats = np.tile(lats, n_valid_channels)
-    all_lons = np.tile(lons, n_valid_channels)
-    all_elevs = np.tile(elevs, n_valid_channels)
-    all_solza = np.tile(solar_za, n_valid_channels)
-    all_solaza = np.tile(solar_azi, n_valid_channels)
-    all_satza = np.tile(sat_za, n_valid_channels)
-    all_sataza = np.tile(sat_azi, n_valid_channels)
 
-    all_obs = np.empty(total_rows, dtype=np.float32)
-    all_sensor_idx = np.empty(total_rows, dtype=np.uint16)
-    all_wavenumber = np.empty(total_rows, dtype=np.float64)
-    all_scan_angle = np.tile(sat_za, n_valid_channels)  # scan angle ≈ sat zenith
-    all_quality = np.tile(quality, n_valid_channels)
+def _parse_native_mhs(data: bytes) -> pd.DataFrame:
+    """Parse an MHS Level 1B EPS native format file.
 
-    for i, ch_idx in enumerate(valid_channels):
-        start = i * rows_per_channel
-        end = start + rows_per_channel
-        all_obs[start:end] = bt_arrays[ch_idx].astype(np.float32)
-        all_sensor_idx[start:end] = ch_idx
-        all_wavenumber[start:end] = wn_arr[ch_idx - 1]
+    Extracts MDR (Measurement Data Record) scan lines and converts
+    calibrated radiances to brightness temperatures.  Band correction
+    parameters (central wavenumber, intercept, slope) are read from the
+    GIADR-MHS-RADIANCE record embedded in each product file.
+
+    Parameters
+    ----------
+    data : bytes
+        Complete file contents of an MHS .nat file
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per (scan_line, FOV, channel) observation with columns:
+        time, class, lat, lon, elev, scan_angle, sensor_index, solza,
+        solaza, satellite_za, satellite_aza, quality, satellite,
+        observation, variable
+    """
+    footprints = _parse_mhs_footprints(data)
+    if footprints is None:
+        return pd.DataFrame()
+    return _long_frame(footprints, "mhs")
+
+
+def _long_frame(footprints: dict[str, Any], variable: str) -> pd.DataFrame:
+    """Long frame, one row per footprint and channel (channel-major)."""
+    n_channels = footprints["observation"].shape[1]
+    n = len(footprints["lat"])
+
+    def tile(name: str) -> np.ndarray:
+        return np.tile(footprints[name], n_channels)
 
     df = pd.DataFrame(
         {
-            "time": pd.to_datetime(all_times),
+            "time": pd.to_datetime(tile("time")),
             "class": "rad",
-            "lat": all_lats,
-            "lon": all_lons,
-            "elev": all_elevs,
-            "scan_angle": all_scan_angle,
-            "sensor_index": all_sensor_idx,
-            "wavenumber": all_wavenumber,
-            "solza": all_solza,
-            "solaza": all_solaza,
-            "satellite_za": all_satza,
-            "satellite_aza": all_sataza,
-            "quality": all_quality,
-            "satellite": satellite,
-            "observation": all_obs,
-            "variable": "mhs",
+            "lat": tile("lat"),
+            "lon": tile("lon"),
+            "elev": tile("elev"),
+            "scan_angle": tile("scan_angle"),
+            "scan_position": tile("scan_position"),
+            "sensor_index": np.repeat(np.arange(1, n_channels + 1, dtype=np.uint16), n),
+            "wavenumber": np.repeat(footprints["wavenumber"], n),
+            "solza": tile("solza"),
+            "solaza": tile("solaza"),
+            "satellite_za": tile("satellite_za"),
+            "satellite_aza": tile("satellite_aza"),
+            "quality": tile("quality"),
+            "satellite": footprints["satellite"],
+            "observation": footprints["observation"].T.reshape(-1).astype(np.float32),
+            "variable": variable,
         }
     )
+    if "publication_time" in footprints:
+        df["publication_time"] = pd.to_datetime(tile("publication_time"))
 
     # Drop rows with invalid geolocation or NaN observations
     df = df.dropna(subset=["observation", "lat", "lon"])
     df = df[(df["lat"] >= -90) & (df["lat"] <= 90)]
 
     return df
+
+
+def _product_publication(product: Any) -> datetime | None:
+    """Data Store publication time of an eumdac product (naive UTC), if known."""
+    try:
+        published = product.ingested
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(published, datetime):
+        return None
+    if published.tzinfo is not None:
+        published = published.astimezone(timezone.utc).replace(tzinfo=None)
+    return published
 
 
 @check_optional_dependencies()
@@ -470,6 +532,26 @@ class MetOpMHS:
     Each scan line contains 90 FOVs with ~16 km spatial resolution at nadir.
     A typical orbit pass contains ~2300 scan lines.
 
+    The scene radiances of EUMETSAT's Level 1B product are corrected for the
+    antenna side lobes. The NCEP ``1bmhs`` dumps, the NNJA archive
+    ([`NNJAObsSat`][earth2studio.data.NNJAObsSat]) and the models trained on it
+    such as [`HealDAv2`][earth2studio.models.da.HealDAv2] carry the uncorrected
+    antenna temperature, 0.1--0.4 K colder. ``antenna_temperature=True`` removes
+    the correction with the CRTM antenna-correction coefficients GSI applies
+    (``T_a = (A_earth + A_platform) T_b + A_space T_space``, per channel and field
+    of view).
+
+    ``layout="wide"`` returns one row per footprint in the column layout of a wide
+    :class:`~earth2studio.data.NNJAObsSat` MHS frame (``scan_position`` is the
+    FOV number 1--90, ``cycle_time`` the six-hourly GDAS cycle whose dump window
+    holds the footprint), so it can stand in for the NNJA/GDAS stream of a
+    near-real-time analysis. Both layouts carry ``publication_time``, the Data
+    Store publication time of the product a footprint came from;
+    ``search_tolerance`` bounds it relative to the requested time, as in
+    [`WIS2ObsConv`][earth2studio.data.WIS2ObsConv], to reproduce the data a
+    real-time run would have had at a cutoff. A footprint in several products is
+    returned once, from the earliest published.
+
     Parameters
     ----------
     satellite : str, optional
@@ -486,6 +568,19 @@ class MetOpMHS:
     async_timeout : int, optional
         Time in seconds after which download will be cancelled if not finished,
         by default 600
+    antenna_temperature : bool, optional
+        Return antenna temperature, as the NCEP/NNJA ``1bmhs`` dumps, instead of
+        the antenna-corrected brightness temperature, by default False
+    layout : {"long", "wide"}, optional
+        ``"long"``: one row per FOV and channel; ``"wide"``: one row per FOV with the
+        channels in fixed-size list columns, as a wide ``NNJAObsSat`` frame, by
+        default "long"
+    search_tolerance : TimeTolerance | None, optional
+        Publication-time offsets from the requested time, independent of
+        ``time_tolerance``: a product is read for a requested time only if its
+        Data Store publication time lies in ``[time + lower, min(now, time +
+        upper)]``. A timedelta gives symmetric bounds; a pair gives (lower, upper)
+        offsets. By default None (no bound: every product published so far)
 
     Warning
     -------
@@ -542,6 +637,13 @@ class MetOpMHS:
             pa.field("satellite", pa.string()),
             pa.field("observation", pa.float32()),
             pa.field("variable", pa.string()),
+            pa.field(
+                "scan_position",
+                pa.uint16(),
+                nullable=True,
+                metadata={"description": "Field-of-view number (1-90)"},
+            ),
+            PUBLICATION_TIME_FIELD,
         ]
     )
 
@@ -552,6 +654,9 @@ class MetOpMHS:
         cache: bool = True,
         verbose: bool = True,
         async_timeout: int = 600,
+        antenna_temperature: bool = False,
+        layout: Literal["long", "wide"] = "long",
+        search_tolerance: TimeTolerance | None = None,
     ) -> None:
         if satellite is not None and satellite not in self.VALID_SATELLITES:
             raise ValueError(
@@ -565,6 +670,9 @@ class MetOpMHS:
         self._verbose = verbose
         self._tmp_cache_hash: str | None = None
         self.async_timeout = async_timeout
+        self._antenna_temperature = antenna_temperature
+        self._layout = _validate_layout(layout)
+        self._search_bounds = search_bounds(search_tolerance)
 
         lower, upper = normalize_time_tolerance(time_tolerance)
         self._tolerance_lower = pd.to_timedelta(lower).to_pytimedelta()
@@ -638,7 +746,6 @@ class MetOpMHS:
             per channel.
         """
         time_list, variable_list = prep_data_inputs(time, variable)
-        schema = self.resolve_fields(fields)
 
         # Validate variables against lexicon
         for v in variable_list:
@@ -647,6 +754,7 @@ class MetOpMHS:
                     f"Variable '{v}' not found in MetOpMHSLexicon. "
                     f"Available: {list(MetOpMHSLexicon.VOCAB.keys())}"
                 )
+        schema = self._output_schema(fields, variable_list)
 
         pathlib.Path(self.cache).mkdir(parents=True, exist_ok=True)
 
@@ -657,57 +765,83 @@ class MetOpMHS:
         ]
         dt_min = min(all_times) + self._tolerance_lower
         dt_max = max(all_times) + self._tolerance_upper
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        def _published(published: datetime | None) -> bool:
+            return any(
+                published_in_window(published, t, self._search_bounds, now)
+                for t in all_times
+            )
 
         # Download products from EUMETSAT Data Store
-        product_files = await asyncio.to_thread(self._download_products, dt_min, dt_max)
+        products = await asyncio.to_thread(
+            self._download_products, dt_min, dt_max, _published
+        )
 
-        if not product_files:
+        if not products:
             logger.warning(
                 "No MHS products found for time range {} to {}", dt_min, dt_max
             )
             return self._empty_dataframe(schema)
 
-        # Parse each product file
-        frames: list[pd.DataFrame] = []
-        for fpath in product_files:
+        # Parse each product file, keeping the footprints in the window of a
+        # requested time the product was published for
+        footprints: list[dict[str, Any]] = []
+        wavenumbers: dict[str, np.ndarray] = {}
+        for product in products:
+            fpath, published = (
+                product if isinstance(product, tuple) else (product, None)
+            )
             with open(fpath, "rb") as f:
                 raw = f.read()
-            df = _parse_native_mhs(raw)
-            if not df.empty:
-                frames.append(df)
+            parsed = _parse_mhs_footprints(raw)
+            if parsed is None:
+                continue
+            satellite = parsed.pop("satellite")
+            wavenumbers[satellite] = parsed.pop("wavenumber")
+            obs_time = parsed["time"]
+            keep = np.zeros(obs_time.size, dtype=bool)
+            for t in all_times:
+                if not published_in_window(published, t, self._search_bounds, now):
+                    continue
+                keep |= (obs_time >= np.datetime64(t + self._tolerance_lower)) & (
+                    obs_time <= np.datetime64(t + self._tolerance_upper)
+                )
+            if not keep.any():
+                continue
+            if self._antenna_temperature:
+                parsed["observation"] = antenna_temperature(
+                    parsed["observation"], "mhs", satellite, parsed["scan_position"]
+                )
+            parsed["publication_time"] = np.full(
+                obs_time.size, _publication_ns(published), dtype="datetime64[ns]"
+            )
+            parsed["satellite"] = np.full(obs_time.size, satellite)
+            footprints.append({name: value[keep] for name, value in parsed.items()})
 
-        if not frames:
+        # Overlapping products repeat scans; keep the earliest-published copy
+        footprints = deduplicate_footprints(footprints)
+        footprints = [fp for fp in footprints if len(fp["time"])]
+        if not footprints:
             return self._empty_dataframe(schema)
 
+        if self._layout == "wide":
+            return self._compile_wide(footprints, schema, variable_list)
+
+        frames = []
+        for fp in footprints:
+            for v in variable_list:
+                satellite = str(fp["satellite"][0])
+                frame = _long_frame(
+                    {
+                        **fp,
+                        "satellite": satellite,
+                        "wavenumber": wavenumbers[satellite],
+                    },
+                    v,
+                )
+                frames.append(frame)
         result = pd.concat(frames, ignore_index=True)
-
-        # Deduplicate rows that may appear from overlapping tolerance windows
-        result = result.drop_duplicates(
-            subset=[
-                "time",
-                "lat",
-                "lon",
-                "sensor_index",
-                "satellite",
-                "variable",
-            ]
-        )
-
-        # Filter by time window for each requested timestamp
-        time_masks = []
-        for t in all_times:
-            t_min = t + self._tolerance_lower
-            t_max = t + self._tolerance_upper
-            mask = (result["time"] >= pd.Timestamp(t_min)) & (
-                result["time"] <= pd.Timestamp(t_max)
-            )
-            time_masks.append(mask)
-
-        if time_masks:
-            combined_mask = time_masks[0]
-            for mask in time_masks[1:]:
-                combined_mask = combined_mask | mask
-            result = result[combined_mask]
 
         # Select requested fields
         available_cols = [c for c in schema.names if c in result.columns]
@@ -715,7 +849,53 @@ class MetOpMHS:
 
         return result
 
-    def _download_products(self, dt_start: datetime, dt_end: datetime) -> list[str]:
+    def _output_schema(
+        self, fields: str | list[str] | pa.Schema | None, variables: list[str]
+    ) -> pa.Schema:
+        """Output schema of ``variables`` for the source's layout."""
+        if self._layout == "wide":
+            return resolve_output_schema(
+                sat_wide_output_schema("mhs", variables, None),
+                fields,
+                class_name=type(self).__name__,
+            )
+        return self.resolve_fields(fields)
+
+    def _compile_wide(
+        self,
+        footprints: list[dict[str, Any]],
+        schema: pa.Schema,
+        variables: list[str],
+    ) -> pd.DataFrame:
+        """Wide output, one row per footprint, sorted by satellite and time."""
+        tables = []
+        for f in footprints:
+            n = len(f["time"])
+            columns = {
+                name: value
+                for name, value in f.items()
+                if name not in ("observation", "quality")
+            }
+            columns["class"] = np.full(n, "rad")
+            # Scan-level quality, the same for every channel
+            quality = np.repeat(
+                f["quality"].astype(np.uint32)[:, None], _NUM_CHANNELS, axis=1
+            )
+            tables.append(
+                sat_wide_table(
+                    schema, columns, {v: f["observation"] for v in variables}, quality
+                )
+            )
+        table = pa.concat_tables(tables)
+        table = table.sort_by([("satellite", "ascending"), ("time", "ascending")])
+        return to_dataframe(table, schema, self.SOURCE_ID)
+
+    def _download_products(
+        self,
+        dt_start: datetime,
+        dt_end: datetime,
+        published: Callable[[datetime | None], bool] | None = None,
+    ) -> list[tuple[str, datetime | None]]:
         """Download MHS products from EUMETSAT Data Store.
 
         Parameters
@@ -724,11 +904,15 @@ class MetOpMHS:
             Search window start (UTC)
         dt_end : datetime
             Search window end (UTC)
+        published : Callable[[datetime | None], bool] | None, optional
+            Predicate on a product's publication time; products it rejects are
+            not downloaded, by default None (all)
 
         Returns
         -------
-        list[str]
-            Paths to downloaded native format files
+        list[tuple[str, datetime | None]]
+            Paths to downloaded native format files with the products'
+            publication times (naive UTC)
         """
         token = eumdac.AccessToken(
             credentials=(self._consumer_key, self._consumer_secret)
@@ -746,8 +930,11 @@ class MetOpMHS:
 
         products = collection.search(**search_kwargs)
 
-        downloaded: list[str] = []
+        downloaded: list[tuple[str, datetime | None]] = []
         for product in products:
+            publication = _product_publication(product)
+            if published is not None and not published(publication):
+                continue
             if self._verbose:
                 logger.info(
                     "Downloading MHS product: {} ({}–{})",
@@ -771,7 +958,7 @@ class MetOpMHS:
             cache_name = f"{product}.nat"
             cache_path = os.path.join(self.cache, cache_name)
             if os.path.isfile(cache_path):
-                downloaded.append(cache_path)
+                downloaded.append((cache_path, publication))
                 continue
 
             try:
@@ -779,7 +966,7 @@ class MetOpMHS:
                     raw = stream.read()
                 with open(cache_path, "wb") as f:
                     f.write(raw)
-                downloaded.append(cache_path)
+                downloaded.append((cache_path, publication))
             except Exception as exc:
                 logger.warning("Failed to download product {}: {}", product, exc)
 
@@ -798,6 +985,8 @@ class MetOpMHS:
         pd.DataFrame
             Empty DataFrame with correct columns
         """
+        if self._layout == "wide":
+            return to_dataframe(schema.empty_table(), schema, self.SOURCE_ID)
         return pd.DataFrame({name: pd.Series(dtype="object") for name in schema.names})
 
     @classmethod

@@ -17,7 +17,7 @@
 import asyncio
 import pathlib
 import shutil
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -25,6 +25,7 @@ import pyarrow as pa
 import pytest
 
 from earth2studio.data import JPSS_ATMS
+from earth2studio.data.utils_ncep import sat_wide_output_schema
 
 
 # ---------------------------------------------------------------------------
@@ -136,6 +137,8 @@ def _make_mock_bufr_decode(n_fov=4, n_channels=22):
             "satelliteZenithAngle": np.full(n_fov, 30.0),
             "bearingOrAzimuth": np.full(n_fov, 90.0),
             "brightnessTemperature": bt_flat_channel_major,
+            "antennaTemperature": bt_flat_channel_major - 0.5,
+            "scanLineNumber": np.full(n_fov, 7.0),
             "channelDataQualityFlags": np.zeros(n_channels, dtype=np.int64),
             # Time fields (may be scalar-length or per-subset arrays)
             "year": np.array([2024]),
@@ -143,7 +146,7 @@ def _make_mock_bufr_decode(n_fov=4, n_channels=22):
             "day": np.array([1]),
             "hour": np.array([12]),
             "minute": np.array([0]),
-            "second": np.zeros(n_fov),
+            "second": np.full(n_fov, 8.351),
         }
         if key in mapping:
             return mapping[key]
@@ -373,3 +376,108 @@ def test_jpss_atms_parse_filename():
 
     # Truncated timestamp
     assert JPSS_ATMS._parse_filename_time("ATMS_v1r0_j01_s2024.bufr") is None
+
+
+def test_jpss_atms_call_mock_wide(tmp_path):
+    """Wide layout: one row per FOV in the NNJA wide ATMS layout."""
+    n_fov, n_channels = 4, 22
+    get_se, get_array_se, bt = _make_mock_bufr_decode(n_fov, n_channels)
+    fake_bufr = tmp_path / "fakefile.bufr"
+    fake_bufr.write_bytes(b"\x00" * 32)
+    published = datetime(2024, 6, 1, 12, 37)
+    task = MagicMock(
+        s3_uri="s3://fake/file.bufr",
+        datetime_min=datetime(2024, 6, 1, 11, 30),
+        datetime_max=datetime(2024, 6, 1, 12, 30),
+        satellite="n20",
+        variable="atms_antenna_temperature",
+        bufr_key="antennaTemperature",
+        modifier=lambda x: x,
+        publication_time=published,
+    )
+    with (
+        patch.object(JPSS_ATMS, "_fetch_remote_file", return_value=None),
+        patch.object(JPSS_ATMS, "_cache_path", return_value=str(fake_bufr)),
+        patch.object(JPSS_ATMS, "_create_tasks", return_value=[task]),
+        patch("earth2studio.data.jpss_atms.eccodes") as mock_eccodes,
+    ):
+        messages = iter([1])
+        mock_eccodes.codes_bufr_new_from_file = lambda fh: next(messages, None)
+        mock_eccodes.codes_get = MagicMock(side_effect=get_se)
+        mock_eccodes.codes_get_array = MagicMock(side_effect=get_array_se)
+        ds = JPSS_ATMS(satellites=["n20"], cache=False, verbose=False, layout="wide")
+        df = ds(datetime(2024, 6, 1, 12), ["atms_antenna_temperature"])
+
+    assert list(df.columns) == (
+        sat_wide_output_schema("atms", ["atms_antenna_temperature"], None).names
+    )
+    assert df.attrs["channels"] == {"atms": list(range(1, 23))}
+    assert len(df) == n_fov
+    np.testing.assert_allclose(
+        np.stack(df["observation_atms_antenna_temperature"].to_numpy()),
+        bt - 0.5,
+        rtol=1e-6,
+    )
+    # Scan-line time with its millisecond fraction, the same for every FOV
+    assert (df["time"] == np.datetime64("2024-06-01T12:00:08.351", "ns")).all()
+    assert (df["cycle_time"] == np.datetime64("2024-06-01T12:00", "ns")).all()
+    assert df["scan_position"].tolist() == [1, 2, 3, 4]
+    assert (df["scan_line"] == 7).all()
+    assert (df["publication_time"] == np.datetime64(published, "ns")).all()
+    assert (df["satellite"] == "n20").all()
+
+
+class _FakeModifiedStore(_FakeATMSStore):
+    """Fake store that also reports S3 LastModified times."""
+
+    def __init__(self, keys, modified):
+        super().__init__(keys)
+        self._modified = modified
+
+    def list_async(self, prefix=None, **kwargs):
+        keys = [k for k in self._keys if prefix is None or k.startswith(prefix)]
+
+        async def _gen():
+            yield [
+                {
+                    "path": k,
+                    "last_modified": self._modified[k].replace(tzinfo=timezone.utc),
+                }
+                for k in keys
+            ]
+
+        return _gen()
+
+
+@pytest.mark.timeout(15)
+def test_jpss_atms_create_tasks_search_tolerance():
+    """Only granules published within the search window become tasks."""
+    day = "ATMS_BUFR/2024/06/01/"
+    early = f"{day}ATMS_v1r0_j01_s20240601115800_e20240601115832_c20240601123500.bufr"
+    late = f"{day}ATMS_v1r0_j01_s20240601120000_e20240601120032_c20240601131000.bufr"
+    modified = {
+        early: datetime(2024, 6, 1, 12, 35),
+        late: datetime(2024, 6, 1, 13, 10),
+    }
+    for tolerance, expected in [
+        (None, {early, late}),
+        ((timedelta(hours=-1), timedelta(hours=1)), {early}),
+        ((timedelta(hours=-1), timedelta(minutes=10)), set()),
+    ]:
+        ds = JPSS_ATMS(
+            satellites=["n20"],
+            time_tolerance=timedelta(minutes=5),
+            cache=False,
+            verbose=False,
+            search_tolerance=tolerance,
+        )
+        ds.stores = {"noaa-nesdis-n20-pds": _FakeModifiedStore([early, late], modified)}
+        tasks = asyncio.run(ds._create_tasks([datetime(2024, 6, 1, 12)], ["atms"]))
+        assert {
+            t.s3_uri.removeprefix("s3://noaa-nesdis-n20-pds/") for t in tasks
+        } == expected
+        for t in tasks:
+            assert (
+                t.publication_time
+                == modified[t.s3_uri.removeprefix("s3://noaa-nesdis-n20-pds/")]
+            )

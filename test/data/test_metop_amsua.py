@@ -33,11 +33,14 @@ from earth2studio.data.metop_amsua import (
     _NUM_FOVS,
     _QUALITY_OFFSET,
     _WAVENUMBERS,
+    _parse_amsua_footprints,
     _parse_grh,
     _parse_mphr,
     _parse_native_amsua,
 )
 from earth2studio.data.utils import radiance_to_bt
+from earth2studio.data.utils_eumetsat import antenna_temperature
+from earth2studio.data.utils_ncep import sat_wide_output_schema
 from earth2studio.lexicon import MetOpAMSUALexicon
 
 
@@ -67,8 +70,15 @@ def _build_mdr(
     lat: np.ndarray | None = None,
     lon: np.ndarray | None = None,
     quality_val: int = 0,
+    start: datetime | None = None,
 ) -> bytes:
-    grh = _build_grh(_MDR_RECORD_CLASS, 0, _MDR_RECORD_SUBCLASS, _MDR_SIZE)
+    grh = bytearray(_build_grh(_MDR_RECORD_CLASS, 0, _MDR_RECORD_SUBCLASS, _MDR_SIZE))
+    if start is not None:
+        # GRH record start time: CDS day since 2000-01-01, ms of day
+        delta = start - datetime(2000, 1, 1)
+        ms = delta.seconds * 1000 + delta.microseconds // 1000
+        struct.pack_into(">HI", grh, 8, delta.days, ms)
+    grh = bytes(grh)
     payload = bytearray(_MDR_SIZE - _GRH_SIZE)
 
     # SCENE_RADIANCE at payload offset 2 (record offset 22)
@@ -116,7 +126,12 @@ def _build_mdr(
     return grh + bytes(payload)
 
 
-def _build_native_file(spacecraft_id: str = "M01", n_scans: int = 1) -> bytes:
+def _build_native_file(
+    spacecraft_id: str = "M01",
+    n_scans: int = 1,
+    start: datetime | None = None,
+    radiances: np.ndarray | None = None,
+) -> bytes:
     mphr = _build_mphr(
         {
             "SPACECRAFT_ID": spacecraft_id,
@@ -124,7 +139,13 @@ def _build_native_file(spacecraft_id: str = "M01", n_scans: int = 1) -> bytes:
             "SENSING_END": "20250115100800Z",
         }
     )
-    mdrs = b"".join(_build_mdr() for _ in range(n_scans))
+    mdrs = b"".join(
+        _build_mdr(
+            radiances=radiances,
+            start=None if start is None else start + timedelta(seconds=8 * i),
+        )
+        for i in range(n_scans)
+    )
     return mphr + mdrs
 
 
@@ -320,3 +341,111 @@ def test_parse_native_amsua_quality():
     df = _parse_native_amsua(data)
     assert len(df) == _NUM_FOVS * n_channels
     assert (df["quality"] == 42).all()
+
+
+def test_parse_amsua_footprints_scan_times():
+    """Scan times come from the MDR record headers, 200 ms apart per FOV."""
+    start = datetime(2025, 1, 15, 10, 0, 21, 872000)
+    footprints = _parse_amsua_footprints(_build_native_file(n_scans=2, start=start))
+    assert footprints["satellite"] == "metop-b"
+    assert footprints["observation"].shape == (2 * _NUM_FOVS, _NUM_CHANNELS)
+    np.testing.assert_array_equal(
+        footprints["scan_position"], np.tile(np.arange(1, _NUM_FOVS + 1), 2)
+    )
+    np.testing.assert_array_equal(footprints["scan_line"], np.repeat([1, 2], 30))
+    times = footprints["time"]
+    assert times[0] == np.datetime64(start, "ns")
+    assert times[_NUM_FOVS - 1] == np.datetime64(
+        start + timedelta(seconds=0.2 * 29), "ns"
+    )
+    assert times[_NUM_FOVS] == np.datetime64(start + timedelta(seconds=8), "ns")
+
+    # Record times outside the sensing period: scans spread over the period
+    footprints = _parse_amsua_footprints(_build_native_file(n_scans=2))
+    assert footprints["time"][0] == np.datetime64("2025-01-15T10:00:00", "ns")
+    assert footprints["time"][_NUM_FOVS] == np.datetime64("2025-01-15T10:08:00", "ns")
+
+
+def _products(tmp_path, published, start=datetime(2025, 1, 15, 10, 0, 1)):
+    paths = []
+    for i, pub in enumerate(published):
+        path = tmp_path / f"product_{i}.nat"
+        path.write_bytes(_build_native_file(n_scans=2, start=start))
+        paths.append((str(path), pub))
+    return paths
+
+
+@pytest.mark.parametrize("antenna", [False, True])
+def test_metop_amsua_call_mock_wide(tmp_path, antenna):
+    published = datetime(2025, 1, 15, 11, 0)
+    # The same two scans in two products: returned once, from the first published
+    products = _products(tmp_path, [published + timedelta(hours=1), published])
+    with patch.object(MetOpAMSUA, "_download_products", return_value=products):
+        ds = MetOpAMSUA(
+            time_tolerance=timedelta(hours=1),
+            cache=False,
+            verbose=False,
+            layout="wide",
+            antenna_temperature=antenna,
+        )
+        df = ds(datetime(2025, 1, 15, 10), ["amsua"])
+
+    assert list(df.columns) == sat_wide_output_schema("amsua", ["amsua"], None).names
+    assert df.attrs["channels"] == {"amsua": list(range(1, 16))}
+    assert len(df) == 2 * _NUM_FOVS
+    assert (df["publication_time"] == np.datetime64(published, "ns")).all()
+    assert (df["satellite"] == "metop-b").all()
+    assert (df["cycle_time"] == np.datetime64("2025-01-15T12:00", "ns")).all()
+    assert sorted(df["scan_position"].unique()) == list(range(1, 31))
+    obs = np.stack(df["observation_amsua"].to_numpy())
+    assert obs.shape == (2 * _NUM_FOVS, _NUM_CHANNELS)
+    quality = np.stack(df["quality"].to_numpy())
+    assert quality.shape == obs.shape and (quality == 0).all()
+    brightness = radiance_to_bt(np.full(15, 0.01), _WAVENUMBERS)
+    if antenna:
+        assert (obs < brightness[None, :]).all()
+    else:
+        np.testing.assert_allclose(
+            obs, np.broadcast_to(brightness, obs.shape), rtol=1e-6
+        )
+
+
+def test_metop_amsua_search_tolerance(tmp_path):
+    published = datetime(2025, 1, 15, 11, 0)
+    products = _products(tmp_path, [published])
+    with patch.object(MetOpAMSUA, "_download_products", return_value=products):
+        # Published after the cutoff (request time + 30 min): nothing returned
+        ds = MetOpAMSUA(
+            time_tolerance=timedelta(hours=1),
+            cache=False,
+            verbose=False,
+            search_tolerance=(timedelta(hours=-6), timedelta(minutes=30)),
+        )
+        df = ds(datetime(2025, 1, 15, 10), ["amsua"])
+        assert df.empty
+        # Published before the cutoff
+        ds = MetOpAMSUA(
+            time_tolerance=timedelta(hours=1),
+            cache=False,
+            verbose=False,
+            search_tolerance=(timedelta(hours=-6), timedelta(hours=2)),
+        )
+        df = ds(datetime(2025, 1, 15, 10), ["amsua"])
+        assert len(df) == 2 * _NUM_FOVS * _NUM_CHANNELS
+        assert (df["publication_time"] == published).all()
+        assert sorted(df["scan_position"].unique()) == list(range(1, 31))
+
+
+def test_metop_amsua_antenna_temperature():
+    bt = np.full((2, _NUM_CHANNELS), 250.0)
+    ta = antenna_temperature(bt, "amsua", "metop-b", np.array([1, 30]))
+    # Removing the cold-space side-lobe correction lowers the temperature by
+    # roughly A_space * (T_b - T_space), a few tenths of a kelvin
+    assert ((bt - ta) > 0.1).all() and ((bt - ta) < 3.0).all()
+    assert np.isnan(
+        antenna_temperature(np.full((1, 15), np.nan), "amsua", "metop-c", [15])
+    ).all()
+    with pytest.raises(KeyError):
+        antenna_temperature(bt, "amsua", "metop-sga1", np.array([1, 2]))
+    with pytest.raises(ValueError):
+        antenna_temperature(bt, "amsua", "metop-b", np.array([0, 31]))
