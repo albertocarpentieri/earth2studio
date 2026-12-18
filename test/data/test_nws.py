@@ -27,9 +27,9 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
-from earth2studio.data import NWS_METAR
+from earth2studio.data import NWSMetar
 from earth2studio.data import nws as nws_module
-from earth2studio.lexicon import NWS_METARLexicon
+from earth2studio.lexicon import NWSMetarLexicon
 
 NOW = datetime.now(timezone.utc).replace(tzinfo=None)
 # A full hour 3 h ago: its cycle file and the next one are complete
@@ -131,7 +131,7 @@ def mock_feed(monkeypatch, tmp_path):
     ],
 )
 def test_nws_metar_fetch(time, variable):
-    ds = NWS_METAR(time_tolerance=timedelta(minutes=30), cache=False)
+    ds = NWSMetar(time_tolerance=timedelta(minutes=30), cache=False, layout="long")
     df = ds(time, variable)
 
     assert list(df.columns) == ds.SCHEMA.names
@@ -147,7 +147,7 @@ def test_nws_metar_fetch(time, variable):
 @pytest.mark.live(timeout=120)
 @pytest.mark.parametrize("cache", [True, False])
 def test_nws_metar_cache(cache):
-    ds = NWS_METAR(time_tolerance=timedelta(minutes=30), cache=cache)
+    ds = NWSMetar(time_tolerance=timedelta(minutes=30), cache=cache)
     cache_path = pathlib.Path(ds.cache)
     df = ds(LIVE_TIME, ["t", "pres"])
     assert not df.empty
@@ -163,12 +163,14 @@ def test_nws_metar_cache(cache):
 
 
 def test_nws_metar_call_mock(mock_feed):
-    ds = NWS_METAR(time_tolerance=timedelta(minutes=30), cache=True, verbose=False)
+    ds = NWSMetar(
+        time_tolerance=timedelta(minutes=30), cache=True, verbose=False, layout="long"
+    )
     variables = ["t", "q", "pres", "u", "v"]
     df = ds(HOUR, variables)
 
     assert list(df.columns) == ds.SCHEMA.names
-    assert df.attrs["source"] == "NWS_METAR"
+    assert df.attrs["source"] == "earth2studio.data.NWSMetar"
     # The file of hour HH holds reports from about HH-1h to HH+1h
     hours = {f"{(HOUR + timedelta(hours=h)).hour:02d}Z" for h in (-1, 0, 1)}
     assert {k.rsplit("/", 1)[1][:3] for k in mock_feed["head"]} == hours
@@ -198,14 +200,13 @@ def test_nws_metar_call_mock(mock_feed):
     assert pd.isna(wind["elev"]) and wind["station_elev"] == 1656.0
     assert wind["pres"] == mass["pres"]
 
-    # The report at HH-5 min is in the file of hour HH; the arrival time is the
-    # file's Last-Modified time
-    assert mass["cycle_time"] == HOUR
+    # Synthetic six-hourly cycle (cycle - 3h, cycle + 3h]; the arrival time is
+    # the Last-Modified time of the file the report was read from
+    assert mass["cycle_time"] == (pd.Timestamp(t0) - pd.Timedelta(hours=3)).ceil("6h")
     assert mass["arrival_time"] == HOUR + timedelta(hours=1, minutes=10)
 
     # Remark group gives tenths of a degree (report of the previous hour's file)
     late = df[(df["station"] == "KDEN") & (df["time"] == HOUR - timedelta(minutes=7))]
-    assert (late["cycle_time"] == HOUR - timedelta(hours=1)).all()
     assert late[late["variable"] == "t"]["observation"].iloc[0] == pytest.approx(
         277.55, abs=1e-3
     )
@@ -233,8 +234,41 @@ def test_nws_metar_call_mock(mock_feed):
     assert len(df2) == len(df[df["variable"] == "t"])
 
 
+def test_nws_metar_wide_layout(mock_feed):
+    ds = NWSMetar(time_tolerance=timedelta(minutes=30), verbose=False)
+    df = ds(HOUR, ["u", "v", "q", "t", "pres"])
+    assert list(df.columns) == ds._wide_schema(["u", "v", "q", "t", "pres"]).names
+    assert "observation" not in df.columns
+    assert set(df["type"]) == {187, 287}
+    t0 = HOUR - timedelta(minutes=5)
+    kden = df[(df["station"] == "KDEN") & (df["time"] == t0)].set_index("type")
+    mass, wind = kden.loc[187], kden.loc[287]
+    assert mass["observation_t"] == pytest.approx(278.15)
+    assert mass["observation_pres"] == pytest.approx(83200.0, abs=100.0)
+    assert pd.isna(mass["observation_u"]) and pd.isna(wind["observation_t"])
+    assert wind["observation_u"] == pytest.approx(10 * 0.514444, rel=1e-5)
+    assert pd.isna(wind["observation_pres"]) and wind["pres"] == mass["pres"]
+    assert (mass["quality_t"], mass["quality_pres"], mass["pressure_quality"]) == (
+        2,
+        2,
+        2,
+    )
+    assert pd.isna(mass["quality_u"]) and wind["quality_u"] == 2
+    assert mass["elev"] == 1656.0 and pd.isna(wind["elev"])
+    assert (mass["level_cat"], wind["level_cat"]) == (0, 6)
+
+    # Only rows holding a requested variable; fields project the wide schema
+    winds = ds(HOUR, ["u", "v"], fields=["time", "type", "observation_u"])
+    assert list(winds.columns) == ["time", "type", "observation_u"]
+    assert set(winds["type"]) == {287}
+    with pytest.raises(KeyError):
+        ds(HOUR, "t", fields=["observation_u"])
+    with pytest.raises(ValueError):
+        ds(HOUR, ["t", "t"])
+
+
 def test_nws_metar_wide_window(mock_feed):
-    ds = NWS_METAR(time_tolerance=timedelta(hours=1), verbose=False)
+    ds = NWSMetar(time_tolerance=timedelta(hours=1), verbose=False, layout="long")
     df = ds([HOUR, HOUR + timedelta(minutes=30)], ["u", "t"])
     assert list(df["variable"].astype(str).unique()) == ["u", "t"]
     t1 = HOUR + timedelta(minutes=53)
@@ -246,7 +280,7 @@ def test_nws_metar_wide_window(mock_feed):
 @pytest.mark.parametrize("use_async", [False, True])
 @pytest.mark.parametrize("fail", [False, True])
 def test_nws_metar_cleanup(mock_feed, monkeypatch, cache, use_async, fail):
-    ds = NWS_METAR(cache=cache, verbose=False)
+    ds = NWSMetar(cache=cache, verbose=False)
     cache_path = pathlib.Path(ds.cache)
     assert not cache_path.exists()
 
@@ -273,7 +307,7 @@ def test_nws_metar_cleanup(mock_feed, monkeypatch, cache, use_async, fail):
 
 
 def test_nws_metar_cache_refresh(mock_feed, monkeypatch):
-    ds = NWS_METAR(verbose=False)
+    ds = NWSMetar(verbose=False, layout="long")
     ds(HOUR, "t")
     cache_path = pathlib.Path(ds.cache)
     hh = f"{HOUR.hour:02d}Z"
@@ -338,7 +372,7 @@ def test_nws_metar_parse_report():
     slp = nws_module.parse_report("KABC 010955Z 00000KT 10/05 A2000 RMK SLP950")
     assert slp["alt"] is None and slp["slp"] == pytest.approx(995.0)
     rows = nws_module.report_rows(
-        slp, datetime(2026, 1, 1), datetime(2026, 1, 1), datetime(2026, 1, 1), (0, 0, 0)
+        slp, datetime(2026, 1, 1), datetime(2026, 1, 1), (0, 0, 0)
     )
     assert rows[0]["pob"] == pytest.approx(995.0)
 
@@ -365,31 +399,36 @@ def test_nws_metar_helpers(tmp_path):
 
     pairs = nws_module.read_cycle_file(cycle_text(HOUR) + "\nbad stamp\nKDEN\n")
     assert len(pairs) == 9
-    assert nws_module.cycle_hour(pairs, HOUR.hour, NOW) == HOUR
-    # Without stamps of the hour, the latest such hour before the arrival
-    arrival = HOUR + timedelta(minutes=30)
-    assert nws_module.cycle_hour([], HOUR.hour, arrival) == HOUR
-    assert nws_module.cycle_hour([], (HOUR.hour + 1) % 24, arrival) == HOUR + (
-        timedelta(hours=1) - timedelta(days=1)
+    # Six-hourly cycles (cycle - 3h, cycle + 3h]
+    for t, cycle in (
+        (datetime(2026, 1, 1, 3), datetime(2026, 1, 1, 0)),
+        (datetime(2026, 1, 1, 3, 1), datetime(2026, 1, 1, 6)),
+        (datetime(2026, 1, 1, 21, 30), datetime(2026, 1, 2, 0)),
+        (datetime(2026, 1, 1, 0), datetime(2026, 1, 1, 0)),
+    ):
+        assert nws_module.synthetic_cycle(t) == cycle
+    # NCEP Tetens: dew point 280 K at 1000 hPa is about 6.19 g/kg
+    assert nws_module.specific_humidity(285.0, 280.0, 1e5) == pytest.approx(
+        6.19e-3, rel=5e-3
     )
 
 
 def test_nws_metar_schema_fields():
-    schema = NWS_METAR.resolve_fields(None)
+    schema = NWSMetar.resolve_fields(None)
     assert schema.names[-1] == "arrival_time"
     assert schema.names[:-1] == nws_module.NCEP_CONVENTIONAL_PUBLIC_SCHEMA.names
-    assert NWS_METAR.resolve_fields("observation").names == ["observation"]
-    subset = pa.schema([NWS_METAR.SCHEMA.field("time")])
-    assert NWS_METAR.resolve_fields(subset) == subset
+    assert NWSMetar.resolve_fields("observation").names == ["observation"]
+    subset = pa.schema([NWSMetar.SCHEMA.field("time")])
+    assert NWSMetar.resolve_fields(subset) == subset
     with pytest.raises(KeyError):
-        NWS_METAR.resolve_fields("nonexistent_field")
+        NWSMetar.resolve_fields("nonexistent_field")
     with pytest.raises(TypeError):
-        NWS_METAR.resolve_fields(pa.schema([pa.field("time", pa.string())]))
+        NWSMetar.resolve_fields(pa.schema([pa.field("time", pa.string())]))
 
 
 @pytest.mark.timeout(15)
 def test_nws_metar_exceptions():
-    ds = NWS_METAR(verbose=False)
+    ds = NWSMetar(verbose=False)
     with pytest.raises(KeyError):
         ds(HOUR, "nonexistent_var")
     with pytest.raises(ValueError):
@@ -399,16 +438,16 @@ def test_nws_metar_exceptions():
 
 
 def test_nws_metar_available():
-    assert NWS_METAR.available(HOUR)
-    assert NWS_METAR.available(np.datetime64(HOUR))
-    assert not NWS_METAR.available(NOW + timedelta(hours=3))
-    assert not NWS_METAR.available(datetime(2020, 1, 1))
-    assert not NWS_METAR.available(np.datetime64("2020-01-01"))
+    assert NWSMetar.available(HOUR)
+    assert NWSMetar.available(np.datetime64(HOUR))
+    assert not NWSMetar.available(NOW + timedelta(hours=3))
+    assert not NWSMetar.available(datetime(2020, 1, 1))
+    assert not NWSMetar.available(np.datetime64("2020-01-01"))
 
 
 def test_nws_metar_lexicon():
-    assert set(NWS_METARLexicon.VOCAB) == {"t", "q", "pres", "u", "v"}
-    key, modifier = NWS_METARLexicon["u"]
+    assert set(NWSMetarLexicon.VOCAB) == {"t", "q", "pres", "u", "v"}
+    key, modifier = NWSMetarLexicon["u"]
     assert key == "wind::u"
     frame = pd.DataFrame({"observation": [1.0]})
     assert modifier(frame) is frame

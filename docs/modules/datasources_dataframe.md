@@ -33,7 +33,7 @@ earth2studio.data.NNJAObsSat
 earth2studio.data.NNJAObsSatwnd
 earth2studio.data.NOAAGTSObsConv
 earth2studio.data.NOAAGTSObsGPSRO
-earth2studio.data.NWS_METAR
+earth2studio.data.NWSMetar
 earth2studio.data.NomadsGDASObsConv
 earth2studio.data.RandomDataFrame
 earth2studio.data.UFSObsConv

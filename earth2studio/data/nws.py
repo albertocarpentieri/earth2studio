@@ -26,9 +26,10 @@ import shutil
 import time as _time
 import uuid
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import obstore
@@ -52,10 +53,12 @@ from earth2studio.data.utils_bufr import (
 )
 from earth2studio.data.utils_ncep import (
     NCEP_CONVENTIONAL_PUBLIC_SCHEMA,
+    _conv_stream_schema,
+    _validate_layout,
     assemble_frame,
     resolve_output_schema,
 )
-from earth2studio.lexicon.nws import NWS_METARLexicon
+from earth2studio.lexicon.nws import NWSMetarLexicon
 from earth2studio.utils.time import normalize_time_tolerance, timearray_to_datetime
 from earth2studio.utils.type import TimeArray, TimeTolerance, VariableArray
 
@@ -71,15 +74,19 @@ _STATION_TABLE_MAX_AGE = timedelta(days=7)
 # A report stamped later than this after its file's Last-Modified time is dropped
 _MAX_FUTURE = timedelta(minutes=30)
 
-# PrepBUFR conventions shared with NomadsGDASObsConv METAR rows
+# PrepBUFR conventions of the METAR rows of the NCEP PrepBUFR (original event), as
+# NNJAObsConv(original_event=True) returns them
 _MASS_TYPE = 187
 _WIND_TYPE = 287
 _WIND_CAT = 6
 _CLASS = "ADPSFC"
 # PrepBUFR quality mark 2: neutral or not checked
 _QUALITY_NOT_CHECKED = 2
-# NomadsGDASObsConv emits pressure observations at or above this pressure only
+# The ``pres`` variable holds station pressures at or above this pressure only, as
+# for the NCEP sources
 _PRESSURE_MIN_HPA = 500.0
+# Synthetic six-hourly assimilation cycle of a report, (cycle - 3 h, cycle + 3 h]
+_CYCLE = timedelta(hours=6)
 
 _KT = 0.514444  # m/s per knot
 _INHG = 33.8639  # hPa per inch of mercury
@@ -112,45 +119,65 @@ class _NWSMetarTask:
     arrival: datetime | None = None
 
 
-class NWS_METAR:
+_ARRIVAL_FIELD = pa.field(
+    "arrival_time",
+    pa.timestamp("ns"),
+    nullable=True,
+    metadata={
+        "description": (
+            "Last-Modified time of the NWS cycle file the report was read from, an "
+            "upper bound on when it became available"
+        )
+    },
+)
+
+
+class NWSMetar:
     """Near-real-time METAR/SPECI surface reports from the NOAA/NWS text feed.
 
     Downloads the hourly METAR cycle files published by the National Weather
-    Service (``https://tgftp.nws.noaa.gov/data/observations/metar/cycles/HHZ.TXT``),
-    decodes the plain-text reports and returns them as conventional surface
-    observations in the long format of :class:`NomadsGDASObsConv`, with the
-    PrepBUFR conventions NCEP uses for METAR reports:
+    Service (``https://tgftp.nws.noaa.gov/data/observations/metar/cycles/HHZ.TXT``)
+    and decodes the plain-text reports into the conventional observation schema of
+    :class:`NNJAObsConv`, with the values NCEP's PrepBUFR gives METAR reports in
+    their original event (``NNJAObsConv(original_event=True)``, the frames
+    :class:`HealDAv2` takes):
 
-    - type 187 (mass) rows: ``t``, ``q`` and ``pres``, with ``level_cat`` 0 and
-      ``elev`` the station elevation
-    - type 287 (wind) rows: ``u`` and ``v``, with ``level_cat`` 6 and null
-      ``elev``
+    - type 187 (mass) rows: dry-bulb temperature ``t`` (not the virtual
+      temperature of later PrepBUFR events), specific humidity ``q`` and station
+      pressure ``pres``; ``level_cat`` 0 and ``elev`` the station elevation
+    - type 287 (wind) rows: ``u`` and ``v``; ``level_cat`` 6 and null ``elev``
+      (consumers place surface winds at 10 m above ``station_elev``)
+    - ``class`` ADPSFC; every row carries the station pressure in the ``pres``
+      column, the ``pres`` variable only on mass rows at or above 500 hPa
+    - quality marks 2 ("not checked") on every observation and on the pressure,
+      as in the original event; no quality control is applied
 
     Station pressure is computed from the altimeter setting and the station
     elevation (or from the sea-level pressure remark when there is no altimeter
-    group), and specific humidity from the dew point at that pressure. Reports
-    carry no quality control; ``quality`` and ``pressure_quality`` are PrepBUFR
-    quality mark 2 ("not checked").
+    group), and specific humidity from the dew point at that pressure with NCEP's
+    Tetens constants. METAR text gives no station position: latitude, longitude
+    and elevation come from the station table of the NOAA Aviation Weather Center
+    (``https://aviationweather.gov/data/cache/stations.cache.json.gz``), which is
+    downloaded on first use and refreshed weekly. Reports from stations not in
+    that table are dropped.
 
-    METAR text gives no station position. Latitude, longitude and elevation come
-    from the station table of the NOAA Aviation Weather Center
-    (``https://aviationweather.gov/data/cache/stations.cache.json.gz``), which
-    is downloaded on first use and refreshed weekly. Reports from stations not
-    in that table are dropped.
-
-    In addition to the columns of :class:`NomadsGDASObsConv`, the output has an
-    ``arrival_time`` column: the Last-Modified time of the cycle file a report
-    was read from. It is an upper bound on when the report became available.
-    ``cycle_time`` is the hour of that cycle file. When one report is found in
-    several files, or is corrected, the latest correction is kept, then the
-    earliest arrival.
+    ``cycle_time`` is synthetic: the six-hourly cycle whose window
+    ``(cycle - 3h, cycle + 3h]`` holds the report time. ``arrival_time`` is the
+    Last-Modified time of the cycle file a report was read from, an upper bound on
+    when it became available. When one report is found in several files, or is
+    corrected, the latest correction is kept, then the earliest arrival.
 
     Parameters
     ----------
     time_tolerance : TimeTolerance, optional
-        Time tolerance window for filtering observations. Accepts a single value
-        (symmetric +/- window) or a tuple (lower, upper) for asymmetric windows,
-        by default np.timedelta64(10, "m").
+        Report-time window around each requested time. A single value is a
+        symmetric window, a tuple ``(lower, upper)`` an asymmetric one, by default
+        np.timedelta64(10, "m").
+    layout : {"long", "wide"}, optional
+        Output layout, by default "wide": one row per report and report type with
+        ``observation_<variable>`` and ``quality_<variable>`` columns, as
+        :class:`NNJAObsConv` returns for PrepBUFR. ``"long"`` returns one row per
+        observation.
     cache : bool, optional
         Cache downloaded files locally, by default True. Cycle files are keyed by
         their Last-Modified time, so a file that has changed is downloaded again.
@@ -180,34 +207,21 @@ class NWS_METAR:
     - https://tgftp.nws.noaa.gov/data/observations/metar/cycles/
     - https://aviationweather.gov/data/api/
     - https://www.weather.gov/media/wrh/mesowest/metar_decode_key.pdf
+    - https://www.emc.ncep.noaa.gov/mmb/data_processing/prepbufr.doc/table_2.htm
 
     Badges
     ------
     region:global dataclass:observation product:wind product:temp product:atmos product:insitu provider:noaa
     """
 
-    SOURCE_ID = "NWS_METAR"
-
-    SCHEMA: pa.Schema = pa.schema(
-        [
-            *NCEP_CONVENTIONAL_PUBLIC_SCHEMA,
-            pa.field(
-                "arrival_time",
-                pa.timestamp("ns"),
-                nullable=True,
-                metadata={
-                    "description": (
-                        "Last-Modified time of the NWS cycle file the report was "
-                        "read from, an upper bound on when it became available"
-                    )
-                },
-            ),
-        ]
-    )
+    SOURCE_ID = "earth2studio.data.NWSMetar"
+    SCHEMA: pa.Schema = NCEP_CONVENTIONAL_PUBLIC_SCHEMA.append(_ARRIVAL_FIELD)
+    LEXICON = NWSMetarLexicon
 
     def __init__(
         self,
         time_tolerance: TimeTolerance = np.timedelta64(10, "m"),
+        layout: Literal["long", "wide"] = "wide",
         cache: bool = True,
         verbose: bool = True,
         async_timeout: int = 600,
@@ -217,6 +231,7 @@ class NWS_METAR:
         lower, upper = normalize_time_tolerance(time_tolerance)
         self._tolerance_lower = pd.to_timedelta(lower).to_pytimedelta()
         self._tolerance_upper = pd.to_timedelta(upper).to_pytimedelta()
+        self._layout = _validate_layout(layout)
         self._cache = cache
         self._verbose = verbose
         self.async_timeout = async_timeout
@@ -244,14 +259,14 @@ class NWS_METAR:
         time : datetime | list[datetime] | TimeArray
             Timestamps to return data for (UTC).
         variable : str | list[str] | VariableArray
-            Variables to return. Must be in :class:`NWS_METARLexicon`.
+            Variables to return. Must be in :class:`NWSMetarLexicon`.
         fields : str | list[str] | pa.Schema | None, optional
             Schema fields to include in output. None returns all fields.
 
         Returns
         -------
         pd.DataFrame
-            Observation data matching the requested time/variable window.
+            Observations of the requested time windows in the selected layout.
 
         Raises
         ------
@@ -294,14 +309,20 @@ class NWS_METAR:
         fields: str | list[str] | pa.Schema | None = None,
     ) -> pd.DataFrame:
         time_list, variable_list = prep_data_inputs(time, variable)
+        if len(set(variable_list)) != len(variable_list):
+            raise ValueError("variable must not contain duplicates")
         for v in variable_list:
-            if v not in NWS_METARLexicon.VOCAB:
+            if v not in NWSMetarLexicon.VOCAB:
                 raise KeyError(
-                    f"Variable '{v}' not in NWS_METARLexicon. "
-                    f"Available: {list(NWS_METARLexicon.VOCAB)}"
+                    f"Variable '{v}' not in NWSMetarLexicon. "
+                    f"Available: {list(NWSMetarLexicon.VOCAB)}"
                 )
         schema = resolve_output_schema(
-            self.SCHEMA, fields, class_name=type(self).__name__
+            self.SCHEMA
+            if self._layout == "long"
+            else self._wide_schema(variable_list),
+            fields,
+            class_name=type(self).__name__,
         )
         self._validate_time(time_list)
 
@@ -336,15 +357,20 @@ class NWS_METAR:
             self.async_timeout,
         )
         stations = load_station_table(self._station_table_path)
-        table = self._compile_table(tasks, stations, time_list)
+        table = self._compile_table(tasks, stations, time_list, variable_list)
         return assemble_frame(
             [(None, table)],
-            "long",
+            self._layout,
             variable_list,
             self.SCHEMA,
             schema,
             self.SOURCE_ID,
         )
+
+    @classmethod
+    def _wide_schema(cls, variables: list[str]) -> pa.Schema:
+        """Wide PrepBUFR columns of ``variables`` plus ``arrival_time``."""
+        return _conv_stream_schema(variables, cls.__name__).append(_ARRIVAL_FIELD)
 
     def _create_tasks(self, times: list[datetime]) -> list[_NWSMetarTask]:
         """Cycle files that can hold reports in the requested windows.
@@ -424,9 +450,10 @@ class NWS_METAR:
         tasks: list[_NWSMetarTask],
         stations: dict[str, tuple[float, float, float]],
         times: list[datetime],
+        variables: list[str],
     ) -> pa.Table:
         """Decode the downloaded cycle files into one wide table for the
-        requested windows."""
+        requested windows, with the rows that hold any of ``variables``."""
         best: dict[tuple[str, datetime], tuple] = {}
         for task in tasks:
             if task.local_path is None or task.arrival is None:
@@ -434,7 +461,6 @@ class NWS_METAR:
             with open(task.local_path, encoding="ascii", errors="replace") as f:
                 text = f.read()
             pairs = read_cycle_file(text)
-            cycle = cycle_hour(pairs, task.hour, task.arrival)
             for stamp, report_text in pairs:
                 report = parse_report(report_text)
                 if report is None:
@@ -454,28 +480,28 @@ class NWS_METAR:
                 )
                 old = best.get(key)
                 if old is None or rank < old[0]:
-                    best[key] = (rank, report, cycle)
+                    best[key] = (rank, report)
 
         windows = [
             (t + self._tolerance_lower, t + self._tolerance_upper) for t in times
         ]
         rows: list[dict[str, Any]] = []
         missing: Counter = Counter()
-        for (sid, t), (rank, report, cycle) in best.items():
+        for (sid, t), (rank, report) in best.items():
             if not any(lo <= t <= hi for lo, hi in windows):
                 continue
             station = stations.get(sid)
             if station is None:
                 missing[sid] += 1
                 continue
-            rows.extend(report_rows(report, t, rank[1], cycle, station))
+            rows.extend(report_rows(report, t, rank[1], station))
         if missing:
             logger.debug(
                 f"[{self.SOURCE_ID}] dropped reports of {len(missing)} stations "
                 "without metadata"
             )
         rows.sort(key=lambda r: (r["time"], r["station"], r["type"]))
-        return rows_to_table(rows)
+        return rows_to_table(rows, variables)
 
     # ------------------------------------------------------------------
     # Validation
@@ -630,22 +656,12 @@ def read_cycle_file(text: str) -> list[tuple[datetime, str]]:
     return list(pairs)
 
 
-def cycle_hour(
-    pairs: list[tuple[datetime, str]], hour: int, arrival: datetime
-) -> datetime:
-    """The UTC hour a cycle file belongs to: hour ``hour`` on the most frequent
-    date among the time stamps of that hour in its :func:`read_cycle_file`
-    ``pairs``, else the latest such hour not after the file's Last-Modified
-    time."""
-    dates: Counter = Counter()
-    for stamp, _ in pairs:
-        if stamp.hour == hour:
-            dates[stamp.date()] += 1
-    if dates:
-        day = dates.most_common(1)[0][0]
-        return datetime(day.year, day.month, day.day, hour)
-    cycle = arrival.replace(hour=hour, minute=0, second=0, microsecond=0)
-    return cycle - timedelta(days=1) if cycle > arrival else cycle
+def synthetic_cycle(t: datetime) -> datetime:
+    """The six-hourly cycle whose window ``(cycle - 3h, cycle + 3h]`` holds ``t``."""
+    shifted = t - _CYCLE / 2
+    day = shifted.replace(hour=0, minute=0, second=0, microsecond=0)
+    steps = -((day - shifted) // _CYCLE)
+    return day + steps * _CYCLE
 
 
 def resolve_time(day: int, hour: int, minute: int, ref: datetime) -> datetime | None:
@@ -799,12 +815,15 @@ def station_pressure_from_mslp(
 
 
 def specific_humidity(t_k: float, td_k: float, p_pa: float) -> float | None:
-    """Specific humidity (kg/kg) from the dew point; None if the dew point is
-    more than 0.5 K above the temperature."""
+    """Specific humidity (kg/kg) from the dew point, with NCEP's Tetens
+    saturation vapor pressure over liquid water; None if the dew point is more
+    than 0.5 K above the temperature."""
     if td_k > t_k + 0.5:
         return None
     td_k = min(td_k, t_k)
-    e = 611.2 * math.exp(17.67 * (td_k - 273.15) / (td_k - 29.65))
+    e = 610.78 * math.exp(17.269 * (td_k - 273.16) / (td_k - 35.86))
+    if e >= p_pa:
+        return None
     return 0.622 * e / (p_pa - 0.378 * e)
 
 
@@ -822,7 +841,6 @@ def report_rows(
     report: dict[str, Any],
     t: datetime,
     arrival: datetime,
-    cycle: datetime,
     station: tuple[float, float, float],
 ) -> list[dict[str, Any]]:
     """Wide rows of one parsed report: the type 187 mass row and, with a wind
@@ -836,8 +854,6 @@ def report_rows(
         Observation time
     arrival : datetime
         Arrival time of the report
-    cycle : datetime
-        Hour of the cycle file the report was read from
     station : tuple[float, float, float]
         Latitude, longitude in [0, 360) and elevation (m) of the station
 
@@ -860,7 +876,7 @@ def report_rows(
     base = {
         "time": t,
         "arrival_time": arrival,
-        "cycle_time": cycle,
+        "cycle_time": synthetic_cycle(t),
         "station": report["sid"],
         "lat": lat,
         "lon": lon,
@@ -901,10 +917,12 @@ def report_rows(
     return rows
 
 
-def rows_to_table(rows: list[dict[str, Any]]) -> pa.Table:
+def rows_to_table(
+    rows: list[dict[str, Any]], variables: Sequence[str] | None = None
+) -> pa.Table:
     """Wide Arrow table of :func:`report_rows` rows, with the
     ``observation_<variable>`` and ``quality_<variable>`` columns of the NCEP
-    long-format conversion."""
+    wide layout. With ``variables``, only the rows holding any of them are kept."""
     n = len(rows)
 
     def floats(name: str) -> tuple[np.ndarray, np.ndarray]:
@@ -960,7 +978,13 @@ def rows_to_table(rows: list[dict[str, Any]]) -> pa.Table:
             values.astype(np.float32), valid, pa.float32()
         )
         columns[f"quality_{variable}"] = uint16(quality, valid)
-    return pa.table(columns)
+    table = pa.table(columns)
+    if variables is not None and n:
+        held = np.zeros(n, dtype=bool)
+        for variable in variables:
+            held |= observations[variable][1]
+        table = table.filter(pa.array(held))
+    return table
 
 
 def _naive_utc(value: datetime) -> datetime:

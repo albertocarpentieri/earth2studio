@@ -58,7 +58,7 @@ from .ncar import NCAR_ERA5Lexicon
 from .nclimgrid import NClimGridLexicon
 from .nnja import NNJAObsConvLexicon, NNJAObsSatLexicon, NNJAObsSatwndLexicon
 from .noaa_gts import NOAAGTSObsConvLexicon
-from .nws import NWS_METARLexicon
+from .nws import NWSMetarLexicon
 from .opera import OPERALexicon
 from .planetary_computer import (
     PlanetaryComputerECMWFOpenDataIFSLexicon,

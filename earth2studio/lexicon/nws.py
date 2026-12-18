@@ -25,19 +25,19 @@ def _identity(x: pd.DataFrame) -> pd.DataFrame:
     return x
 
 
-class NWS_METARLexicon(metaclass=LexiconType):
+class NWSMetarLexicon(metaclass=LexiconType):
     """NOAA/NWS METAR lexicon for surface observations.
 
     Maps Earth2Studio variable names to the METAR groups each observation is
-    derived from. The variables and units are those of
-    :class:`GDASObsConvLexicon` so METAR rows can be used alongside PrepBUFR
+    derived from. The variables and units are the NNJA conventional labels of
+    :class:`NNJAObsConvLexicon` so METAR rows can be used alongside PrepBUFR
     surface rows. The source returns Earth2Studio units (the modifiers are the
     identity):
 
-    - ``t``: temperature group ``TT/TdTd``, refined by the ``Tsnnnsnnn`` remark
-      when present → Kelvin
-    - ``q``: specific humidity from the dew point at the station pressure →
-      kg kg-1
+    - ``t``: dry-bulb temperature from the group ``TT/TdTd``, refined by the
+      ``Tsnnnsnnn`` remark when present → Kelvin
+    - ``q``: specific humidity from the dew point at the station pressure (NCEP
+      Tetens constants) → kg kg-1
     - ``pres``: station pressure from the altimeter setting (``Annnn`` or
       ``Qnnnn``) and the station elevation, or from the ``SLPnnn`` remark when
       there is no altimeter group → Pa
