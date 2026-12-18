@@ -17,6 +17,7 @@ earth2studio.data.DWDSynop
 earth2studio.data.GHCNDaily
 earth2studio.data.GHCNHourly
 earth2studio.data.GOESGLM
+earth2studio.data.GOESSatwnd
 earth2studio.data.IBTrACS
 earth2studio.data.IEM_ASOS
 earth2studio.data.ISD
@@ -37,6 +38,7 @@ earth2studio.data.RandomDataFrame
 earth2studio.data.UFSObsConv
 earth2studio.data.UFSObsSat
 earth2studio.data.WIS2ObsGPSRO
+earth2studio.data.WIS2Satwnd
 {% endautosummary %}
 
 <!-- mkdocs-badges:end -->
