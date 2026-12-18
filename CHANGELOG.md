@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `WIS2Satwnd` and `GOESSatwnd` data sources for near-real-time geostationary
+  atmospheric motion vectors in the `NNJAObsSatwnd` schema: JMA Himawari and
+  EUMETSAT Meteosat AMVs through WMO WIS2 (building on the WIS2 sources) and GOES-R
+  ABI derived motion winds from the NOAA open-data buckets, typed as the GDAS
+  satwnd dump.
 - `Pipeline` lead-time reductions per stream, such as weekly means with `LeadWindow`.
 - `earth2studio.run.stored_coords` returns the coordinates a `Pipeline` will store
   for each stream, so a scorer or verification store can be set up before the
