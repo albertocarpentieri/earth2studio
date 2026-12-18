@@ -83,6 +83,7 @@ from .ncar import NCAR_ERA5
 from .nclimgrid import NClimGridDaily
 from .nnja import NNJAObsConv, NNJAObsSat, NNJAObsSatwnd
 from .noaa_gts import NOAAGTSObsConv
+from .nws import NWS_METAR
 from .oisst import OISST
 from .opera import OPERA
 from .planetary_computer import (
