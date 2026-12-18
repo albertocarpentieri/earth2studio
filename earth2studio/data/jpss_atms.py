@@ -26,7 +26,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -38,11 +38,22 @@ from earth2studio.data.utils import (
     _sync_async,
     datasource_cache_root,
     gather_with_concurrency,
-    obstore_list_prefix,
+    obstore_list_prefix_modified,
     obstore_read_range,
     obstore_store_from_url,
     prep_data_inputs,
 )
+from earth2studio.data.utils_ncep import (
+    PUBLICATION_TIME_FIELD,
+    _validate_layout,
+    published_in_window,
+    resolve_output_schema,
+    sat_wide_output_schema,
+    sat_wide_table,
+    search_bounds,
+    to_dataframe,
+)
+from earth2studio.data.utils_ncep import publication_ns as _publication_ns
 from earth2studio.lexicon.base import E2STUDIO_SCHEMA
 from earth2studio.lexicon.jpss import (
     JPSSATMSLexicon,
@@ -122,6 +133,10 @@ _ATMS_SCAN_PERIOD_S: float = 8.0 / 3.0  # 2.667 s
 # Each FOV is sampled for ~18 ms with scan speed ~61.6°/s (ATBD §3).
 # The 96 FOVs span ~1.73 s of the 2.667 s scan cycle (~65% duty cycle).
 _ATMS_FOV_DWELL_S: float = 0.018  # 18 ms per FOV
+
+# Listing pad before a request window: a granule file (32 s) whose name time is
+# just before the window still holds footprints inside it
+_GRANULE_PAD = timedelta(minutes=1)
 
 # ATMS channel center frequencies (GHz), 1-indexed → 0-indexed array.
 # Source: JPSS ATMS SDR ATBD, Table 2-1.
@@ -208,6 +223,18 @@ class _ATMSAsyncTask:
     variable: str
     bufr_key: str
     modifier: Callable[[Any], Any]
+    publication_time: datetime | None = None
+
+
+@dataclass
+class _ATMSFootprints:
+    """Decoded footprints of one BUFR file: per-footprint columns and the
+    ``(footprint, channel)`` values of one variable."""
+
+    columns: dict[str, np.ndarray]
+    values: np.ndarray
+    quality: np.ndarray
+    satellite: str
 
 
 @check_optional_dependencies()
@@ -297,6 +324,23 @@ class JPSS_ATMS:
          - 183.31 (fH5)
          - Water-vapour (lower troposphere humidity)
 
+    Two variables are served: ``atms`` is the brightness temperature (BUFR
+    0-12-163) and ``atms_antenna_temperature`` the antenna temperature (0-12-066)
+    of the same files. NCEP's GDAS ``atms`` dump, and so the NNJA archive
+    ([`NNJAObsSat`][earth2studio.data.NNJAObsSat]) and the models trained on it such
+    as [`HealDAv2`][earth2studio.models.da.HealDAv2], carry the antenna
+    temperature; the brightness temperature is 0.4--0.9 K warmer.
+
+    ``layout="wide"`` returns one row per footprint in the column layout of a wide
+    :class:`~earth2studio.data.NNJAObsSat` ATMS frame (``scan_position`` is the FOV
+    number, ``cycle_time`` the six-hourly GDAS cycle whose dump window
+    ``[cycle - 3h, cycle + 3h)`` holds the footprint), so it can stand in for the
+    NNJA/GDAS stream of a near-real-time analysis. Both layouts carry
+    ``publication_time``, the S3 LastModified of the file a footprint came from;
+    ``search_tolerance`` bounds it relative to the requested time, as in
+    [`WIS2ObsConv`][earth2studio.data.WIS2ObsConv], to reproduce the data a
+    real-time run would have had at a cutoff.
+
     Channels 10--15 share the 57.29 GHz oxygen-absorption line but use
     different passband offsets (fO1--fO6), giving each a distinct altitude
     weighting function.  Channels 18--22 similarly share 183.31 GHz with
@@ -323,6 +367,18 @@ class JPSS_ATMS:
         Maximum number of concurrent S3 fetch tasks, by default 24
     retries : int, optional
         Per-file retry count on transient I/O failures, by default 3
+    layout : {"long", "wide"}, optional
+        ``"long"``: one row per FOV and channel; ``"wide"``: one row per FOV with the
+        channels in fixed-size list columns, as a wide ``NNJAObsSat`` frame, by
+        default "long"
+    search_tolerance : TimeTolerance | None, optional
+        Publication-time offsets from the requested time, independent of
+        ``time_tolerance``: a file is read for a requested time only if its S3
+        LastModified lies in ``[time + lower, min(now, time + upper)]``. A
+        timedelta gives symmetric bounds; a pair gives (lower, upper) offsets, e.g.
+        ``(timedelta(hours=-48), timedelta(hours=1))`` for an analysis cut off one
+        hour after its time. By default None (no bound: every file published so
+        far)
 
     Warning
     -------
@@ -372,6 +428,19 @@ class JPSS_ATMS:
             pa.field("satellite", pa.string()),
             pa.field("observation", pa.float32()),
             pa.field("variable", pa.string()),
+            pa.field(
+                "scan_position",
+                pa.uint16(),
+                nullable=True,
+                metadata={"bufr_name": "fieldOfViewNumber (1-96)"},
+            ),
+            pa.field(
+                "scan_line",
+                pa.uint32(),
+                nullable=True,
+                metadata={"bufr_name": "scanLineNumber"},
+            ),
+            PUBLICATION_TIME_FIELD,
         ]
     )
 
@@ -384,6 +453,8 @@ class JPSS_ATMS:
         async_timeout: int = 600,
         max_workers: int = 24,
         retries: int = 3,
+        layout: Literal["long", "wide"] = "long",
+        search_tolerance: TimeTolerance | None = None,
     ) -> None:
         if satellites is None:
             satellites = list(self.VALID_SATELLITES)
@@ -401,6 +472,8 @@ class JPSS_ATMS:
         self._retries = retries
         self.async_timeout = async_timeout
         self._tmp_cache_hash: str | None = None
+        self._layout = _validate_layout(layout)
+        self._search_bounds = search_bounds(search_tolerance)
 
         # Object stores (one per satellite bucket) are lazily initialized
         # on first call
@@ -408,7 +481,9 @@ class JPSS_ATMS:
         # Memoized S3 day-directory listings, one cache dict per bucket
         # (the same bucket-relative prefix exists in multiple buckets).
         # Only day directories that can no longer gain files are cached.
-        self._listing_caches: dict[str, dict[str, list[str]]] = {}
+        self._listing_caches: dict[
+            str, dict[str, list[tuple[str, datetime | None]]]
+        ] = {}
 
         lower, upper = normalize_time_tolerance(time_tolerance)
         self._tolerance_lower = pd.to_timedelta(lower).to_pytimedelta()
@@ -493,15 +568,14 @@ class JPSS_ATMS:
         Returns
         -------
         pd.DataFrame
-            Long-format DataFrame.
+            Long-format (one row per FOV and channel) or wide-format (one row per
+            FOV) DataFrame, depending on ``layout``.
         """
         if self.stores is None:
             await self._async_init()
 
         time_list, variable_list = prep_data_inputs(time, variable)
-        schema = self.resolve_fields(fields)
         self._validate_time(time_list)
-        pathlib.Path(self.cache).mkdir(parents=True, exist_ok=True)
 
         # Validate variables
         for v in variable_list:
@@ -510,6 +584,8 @@ class JPSS_ATMS:
             except KeyError:
                 logger.error(f"Variable id {v} not found in JPSS ATMS lexicon")
                 raise
+        schema = self._output_schema(fields, variable_list)
+        pathlib.Path(self.cache).mkdir(parents=True, exist_ok=True)
 
         # Discover and download BUFR files within tolerance windows
         tasks = await self._create_tasks(time_list, variable_list)
@@ -517,7 +593,7 @@ class JPSS_ATMS:
         # Deduplicate decode work: multiple tasks can reference the same
         # file when tolerance windows overlap.  The URI already encodes
         # bucket (satellite) and file; the variable is included in the key
-        # for safety since _decode_bufr uses task.bufr_key/modifier/variable.
+        # since each variable is a different BUFR field.
         decode_tasks: dict[tuple[str, str], _ATMSAsyncTask] = {}
         for task in tasks:
             decode_tasks.setdefault((task.s3_uri, task.variable), task)
@@ -525,22 +601,21 @@ class JPSS_ATMS:
         # Pipeline: decode each file (in a worker thread, serialized by
         # _ECCODES_LOCK) as soon as its download lands, while other
         # downloads continue in flight.
-        decoded: dict[tuple[str, str], pd.DataFrame] = {}
+        decoded: dict[tuple[str, str], _ATMSFootprints | None] = {}
 
         async def _fetch_and_decode(key: tuple[str, str], task: _ATMSAsyncTask) -> None:
             await self._fetch_remote_file(task.s3_uri)
             local_path = self._cache_path(task.s3_uri)
             if not pathlib.Path(local_path).is_file():
-                # Missing-file warning is emitted per task in
-                # _compile_dataframe
+                # Missing-file warning is emitted per task when compiling
                 return
 
-            def _decode() -> pd.DataFrame:
+            def _decode() -> _ATMSFootprints | None:
                 # eccodes has global state and is not thread-safe: hold the
                 # lock for the whole decode so only one file decodes at a
                 # time (still overlapping with network I/O).
                 with _ECCODES_LOCK:
-                    return self._decode_bufr(local_path, task)
+                    return self._decode_footprints(local_path, task)
 
             try:
                 decoded[key] = await asyncio.to_thread(_decode)
@@ -554,9 +629,22 @@ class JPSS_ATMS:
             verbose=self._verbose,
         )
 
+        if self._layout == "wide":
+            return self._compile_wide(tasks, schema, decoded, variable_list)
         # Compile the decoded frames in task order
-        df = self._compile_dataframe(tasks, schema, decoded)
-        return df
+        return self._compile_dataframe(tasks, schema, decoded)
+
+    def _output_schema(
+        self, fields: str | list[str] | pa.Schema | None, variables: list[str]
+    ) -> pa.Schema:
+        """Output schema of ``variables`` for the source's layout."""
+        if self._layout == "wide":
+            return resolve_output_schema(
+                sat_wide_output_schema("atms", variables, None),
+                fields,
+                class_name=type(self).__name__,
+            )
+        return self.resolve_fields(fields)
 
     # ------------------------------------------------------------------
     # Task creation – discover BUFR granules in S3
@@ -570,9 +658,11 @@ class JPSS_ATMS:
 
         For each requested time ± tolerance we list the relevant day
         directories on each satellite bucket and select files whose
-        embedded start-timestamp falls within the tolerance window.
+        embedded start-timestamp falls within the tolerance window, and, with
+        ``search_tolerance``, whose S3 LastModified lies in the publication window.
         """
         tasks: list[_ATMSAsyncTask] = []
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
 
         for v in variable_list:
             bufr_key, modifier = JPSSATMSLexicon[v]  # type: ignore
@@ -598,7 +688,7 @@ class JPSS_ATMS:
                         # Day directories that can still gain files (today,
                         # allowing an hour of upload latency) bypass the
                         # per-bucket listing memoization
-                        listing = await obstore_list_prefix(
+                        listing = await obstore_list_prefix_modified(
                             self.stores[bucket],
                             day_prefix,
                             cache=self._listing_caches.setdefault(bucket, {}),
@@ -612,12 +702,19 @@ class JPSS_ATMS:
                             day += timedelta(days=1)
                             continue
 
-                        for key in listing:
+                        for key, modified in listing:
                             fname = key.rsplit("/", 1)[-1]
                             file_time = self._parse_filename_time(fname)
                             if file_time is None:
                                 continue
-                            if tmin <= file_time <= tmax:
+                            if not published_in_window(
+                                modified, t, self._search_bounds, now
+                            ):
+                                continue
+                            # A granule (32 s) starting just before the window
+                            # still holds footprints inside it; footprints
+                            # are filtered on their own time when compiling
+                            if tmin - _GRANULE_PAD <= file_time <= tmax:
                                 tasks.append(
                                     _ATMSAsyncTask(
                                         # Keys are bucket-relative; the full
@@ -630,6 +727,7 @@ class JPSS_ATMS:
                                         variable=v,
                                         bufr_key=bufr_key,
                                         modifier=modifier,
+                                        publication_time=modified,
                                     )
                                 )
 
@@ -673,11 +771,11 @@ class JPSS_ATMS:
         self,
         tasks: list[_ATMSAsyncTask],
         schema: pa.Schema,
-        decoded: dict[tuple[str, str], pd.DataFrame],
+        decoded: dict[tuple[str, str], _ATMSFootprints | None],
     ) -> pd.DataFrame:
-        """Assemble the output DataFrame from pre-decoded per-file frames.
+        """Assemble the long output DataFrame from pre-decoded per-file footprints.
 
-        ``decoded`` maps ``(s3_uri, variable)`` to the DataFrame decoded from
+        ``decoded`` maps ``(s3_uri, variable)`` to the footprints decoded from
         that file; entries are absent when the decode failed (already warned
         during the fetch/decode pipeline).
         """
@@ -689,9 +787,12 @@ class JPSS_ATMS:
                 logger.warning(f"Cached file missing for {task.s3_uri}")
                 continue
 
-            df = decoded.get((task.s3_uri, task.variable))
-            if df is None or df.empty:
+            footprints = decoded.get((task.s3_uri, task.variable))
+            if footprints is None:
                 # None: decode failed (warning already emitted); skip
+                continue
+            df = self._long_frame(footprints, task)
+            if df.empty:
                 continue
 
             # Filter by time tolerance window
@@ -729,18 +830,71 @@ class JPSS_ATMS:
         result.attrs["source"] = self.SOURCE_ID
         return result[[name for name in schema.names if name in result.columns]]
 
-    def _decode_bufr(
+    def _compile_wide(
+        self,
+        tasks: list[_ATMSAsyncTask],
+        schema: pa.Schema,
+        decoded: dict[tuple[str, str], _ATMSFootprints | None],
+        variables: list[str],
+    ) -> pd.DataFrame:
+        """Assemble the wide output, one row per footprint, from decoded files.
+
+        A footprint is returned once, if it lies in the window of any task of its
+        file; the variables of a file share its footprints.
+        """
+        by_uri: dict[str, list[_ATMSAsyncTask]] = {}
+        for task in tasks:
+            by_uri.setdefault(task.s3_uri, []).append(task)
+        tables = []
+        for uri, uri_tasks in by_uri.items():
+            first = decoded.get((uri, variables[0]))
+            if first is None or any(decoded.get((uri, v)) is None for v in variables):
+                continue
+            time_ns = first.columns["time"]
+            keep = np.zeros(time_ns.size, dtype=bool)
+            for task in uri_tasks:
+                keep |= (time_ns >= np.datetime64(task.datetime_min, "ns")) & (
+                    time_ns <= np.datetime64(task.datetime_max, "ns")
+                )
+            if not keep.any():
+                continue
+            published = _publication_ns(uri_tasks[0].publication_time)
+            columns = {name: value[keep] for name, value in first.columns.items()}
+            columns["satellite"] = np.full(int(keep.sum()), first.satellite)
+            columns["class"] = np.full(int(keep.sum()), "rad")
+            columns["publication_time"] = np.full(
+                int(keep.sum()), published, dtype="datetime64[ns]"
+            )
+            tables.append(
+                sat_wide_table(
+                    schema,
+                    columns,
+                    {v: decoded[(uri, v)].values[keep] for v in variables},  # type: ignore[union-attr]
+                    first.quality[keep],
+                )
+            )
+        if tables:
+            table = pa.concat_tables(tables)
+            table = table.sort_by([("satellite", "ascending"), ("time", "ascending")])
+        else:
+            table = schema.empty_table()
+        return to_dataframe(table, schema, self.SOURCE_ID)
+
+    def _decode_footprints(
         self,
         path: str,
         task: _ATMSAsyncTask,
-    ) -> pd.DataFrame:
-        """Decode a single ATMS BUFR file into a DataFrame.
+    ) -> _ATMSFootprints | None:
+        """Decode a single ATMS BUFR file into per-footprint arrays.
 
-        Each BUFR message contains *N* subsets (FOVs).  For each subset the
-        brightness temperature array has *C* channel values, yielding
-        ``N * C`` rows in the output.
+        Each BUFR message contains *N* subsets (FOVs); the values of the task's
+        BUFR key are returned as an ``(N, 22)`` array per file.
         """
-        tables: list[pa.Table] = []
+        pieces: list[dict[str, np.ndarray]] = []
+        values: list[np.ndarray] = []
+        qualities: list[np.ndarray] = []
+        sat_name = task.satellite
+        n_channels = JPSSATMSLexicon.ATMS_NUM_CHANNELS
 
         with open(path, "rb") as fh:
             while True:
@@ -750,77 +904,69 @@ class JPSS_ATMS:
                 try:
                     eccodes.codes_set(msgid, "unpack", 1)
 
-                    n_subsets = eccodes.codes_get(msgid, "numberOfSubsets")
+                    n_fov = int(eccodes.codes_get(msgid, "numberOfSubsets"))
+
+                    def _per_fov(key: str, default: float = np.nan) -> np.ndarray:
+                        # Compressed messages return one value when all
+                        # subsets agree; broadcast it to every FOV
+                        try:
+                            arr = np.asarray(
+                                eccodes.codes_get_array(msgid, key), dtype=np.float64
+                            )
+                        except Exception:
+                            return np.full(n_fov, default)
+                        if arr.size == 1:
+                            arr = np.full(n_fov, arr[0])
+                        if arr.size != n_fov:
+                            return np.full(n_fov, default)
+                        return arr
 
                     # Extract per-FOV arrays (length = n_subsets)
-                    lat = eccodes.codes_get_array(msgid, "latitude")
-                    lon = eccodes.codes_get_array(msgid, "longitude")
-                    fov = eccodes.codes_get_array(msgid, "fieldOfViewNumber")
-                    solza = eccodes.codes_get_array(msgid, "solarZenithAngle")
-                    solaza = eccodes.codes_get_array(msgid, "solarAzimuth")
-                    sat_za = eccodes.codes_get_array(msgid, "satelliteZenithAngle")
-                    sat_aza = eccodes.codes_get_array(msgid, "bearingOrAzimuth")
+                    lat = _per_fov("latitude")
+                    lon = _per_fov("longitude")
+                    fov = _per_fov("fieldOfViewNumber")
 
-                    # Brightness temperature array is channel-major:
+                    # Value array is channel-major:
                     # [ch1_fov0, ch1_fov1, ..., ch1_fovN, ch2_fov0, ...]
                     # i.e. shape (n_channels, n_fov) when reshaped, then
-                    # transposed to (n_fov, n_channels) for row iteration.
-                    bt_flat = eccodes.codes_get_array(msgid, task.bufr_key)
-                    n_channels = JPSSATMSLexicon.ATMS_NUM_CHANNELS
-                    n_fov = n_subsets
-
+                    # transposed to (n_fov, n_channels).
+                    bt_flat = np.asarray(
+                        eccodes.codes_get_array(msgid, task.bufr_key), dtype=np.float64
+                    )
                     if bt_flat.size != n_fov * n_channels:
                         logger.warning(
                             f"Unexpected BT array size {bt_flat.size} in {path}, "
                             f"expected {n_fov}×{n_channels}. Skipping message."
                         )
                         continue
-
                     bt = bt_flat.reshape(n_channels, n_fov).T
 
-                    # Per-channel quality flags (shape n_channels, one per channel)
+                    # Per-channel quality flags: one per channel (shared by
+                    # all FOVs) or one per FOV and channel
                     try:
-                        cqf_raw = eccodes.codes_get_array(
-                            msgid, "channelDataQualityFlags"
+                        cqf_raw = np.asarray(
+                            eccodes.codes_get_array(msgid, "channelDataQualityFlags")
                         )
-                        if cqf_raw.size == n_channels:
-                            # One flag per channel (shared across all FOVs)
-                            cqf = cqf_raw.astype(np.uint16)
-                        elif cqf_raw.size == n_fov * n_channels:
-                            # Per-FOV per-channel: reshape to (n_channels, n_fov)
-                            # and transpose to (n_fov, n_channels) so we can
-                            # index cqf_per_fov[i, ch] later.
-                            cqf = cqf_raw.reshape(n_channels, n_fov).T.astype(np.uint16)
+                        if cqf_raw.size == n_fov * n_channels:
+                            cqf = cqf_raw.reshape(n_channels, n_fov).T
                         elif cqf_raw.size >= n_channels:
-                            # Unexpected size — take first n_channels entries
-                            logger.debug(
-                                f"channelDataQualityFlags unexpected size "
-                                f"{cqf_raw.size}, using first {n_channels}"
-                            )
-                            cqf = cqf_raw[:n_channels].astype(np.uint16)
+                            if cqf_raw.size != n_channels:
+                                logger.debug(
+                                    f"channelDataQualityFlags unexpected size "
+                                    f"{cqf_raw.size}, using first {n_channels}"
+                                )
+                            cqf = np.tile(cqf_raw[:n_channels], (n_fov, 1))
                         else:
-                            cqf = np.zeros(n_channels, dtype=np.uint16)
+                            cqf = np.zeros((n_fov, n_channels))
                     except Exception:
-                        cqf = np.zeros(n_channels, dtype=np.uint16)
+                        cqf = np.zeros((n_fov, n_channels))
 
-                    # Time fields — may be scalars or per-subset arrays
-                    # depending on the BUFR producer.  Use codes_get_array
-                    # for all of them and broadcast scalars to length n_fov.
-                    def _get_time_array(key: str) -> np.ndarray:
-                        try:
-                            arr = eccodes.codes_get_array(msgid, key)
-                        except Exception:
-                            arr = np.zeros(n_fov)
-                        if arr.size == 1:
-                            arr = np.full(n_fov, arr[0])
-                        return arr.astype(int)
-
-                    years = _get_time_array("year")
-                    months = _get_time_array("month")
-                    days = _get_time_array("day")
-                    hours = _get_time_array("hour")
-                    minutes = _get_time_array("minute")
-                    seconds = _get_time_array("second")
+                    years = _per_fov("year", 0)
+                    months = _per_fov("month", 0)
+                    days = _per_fov("day", 0)
+                    hours = _per_fov("hour", 0)
+                    minutes = _per_fov("minute", 0)
+                    seconds = _per_fov("second", 0)
 
                     # Satellite id
                     try:
@@ -829,102 +975,140 @@ class JPSS_ATMS:
                     except Exception:
                         sat_name = task.satellite
 
-                    # Build rows vectorized: one per (FOV, channel), FOV-major
-                    # so the row order matches the historical nested loop.
-
-                    # Base integer-second timestamps per FOV; invalid
-                    # component combinations coerce to NaT (the row loop
-                    # skipped these FOVs via ValueError/OverflowError)
+                    # Scan-line start time per FOV. The seconds carry the
+                    # millisecond fraction (0-04-006 at scale 3); invalid
+                    # component combinations coerce to NaT
                     base_time = pd.to_datetime(
                         {
-                            "year": years,
-                            "month": months,
-                            "day": days,
-                            "hour": hours,
-                            "minute": minutes,
-                            "second": seconds,
+                            "year": years.astype(int),
+                            "month": months.astype(int),
+                            "day": days.astype(int),
+                            "hour": hours.astype(int),
+                            "minute": minutes.astype(int),
                         },
                         errors="coerce",
-                    ).to_numpy()
-
-                    # Add sub-second offset based on FOV position in the
-                    # scan line.  BUFR only carries integer-second
-                    # timestamps; the offset recovers ~18 ms per-FOV
-                    # timing from the ATMS scan geometry (ATBD §3).
-                    offsets = np.array(
-                        [_fov_to_time_offset(float(f)) for f in fov],
-                        dtype="timedelta64[us]",
+                    ).to_numpy().astype("datetime64[ns]") + np.round(
+                        np.nan_to_num(seconds) * 1e9
+                    ).astype(
+                        "timedelta64[ns]"
                     )
-                    obs_time = base_time + offsets
 
-                    # Fill-value test kept verbatim from the row loop: only
-                    # values > 1e6 or < 0 are dropped (NaN fails both
-                    # comparisons and is therefore kept)
-                    bt_flat = bt.reshape(-1)
-                    keep = ~((bt_flat > 1e6) | (bt_flat < 0))
-                    keep &= np.repeat(~np.isnat(obs_time), n_channels)
-                    if not keep.any():
-                        continue
-
-                    if cqf.ndim == 2:
-                        quality = cqf.reshape(-1)
-                    else:
-                        quality = np.tile(cqf, n_fov)
-
-                    n_out = int(keep.sum())
-                    columns = {
-                        "time": np.repeat(obs_time, n_channels)[keep].astype(
-                            "datetime64[ms]"
-                        ),
-                        "class": np.full(n_out, "rad", dtype=object),
-                        "lat": np.repeat(lat, n_channels)[keep].astype(np.float32),
-                        "lon": np.repeat(lon % 360.0, n_channels)[keep].astype(
-                            np.float32
-                        ),
-                        "scan_angle": np.repeat(
-                            _fov_to_scan_angle(fov.astype(np.float64)), n_channels
-                        )[keep].astype(np.float32),
-                        "sensor_index": np.tile(
-                            np.arange(1, n_channels + 1, dtype=np.uint16), n_fov
-                        )[keep],
-                        "wavenumber": np.tile(
-                            _ATMS_CHANNEL_WAVENUMBER[:n_channels], n_fov
-                        )[keep],
-                        "solza": np.repeat(solza, n_channels)[keep].astype(np.float32),
-                        "solaza": np.repeat(solaza, n_channels)[keep].astype(
-                            np.float32
-                        ),
-                        "satellite_za": np.repeat(sat_za, n_channels)[keep].astype(
-                            np.float32
-                        ),
-                        "satellite_aza": np.repeat(sat_aza, n_channels)[keep].astype(
-                            np.float32
-                        ),
-                        "quality": quality[keep].astype(np.uint16),
-                        "satellite": np.full(n_out, sat_name, dtype=object),
-                        "observation": np.asarray(task.modifier(bt_flat[keep])).astype(
-                            np.float32
-                        ),
-                        "variable": np.full(n_out, task.variable, dtype=object),
-                    }
-                    tables.append(
-                        pa.table(
-                            {
-                                name: pa.array(columns[name])
-                                for name in self.SCHEMA.names
-                            }
-                        )
+                    pieces.append(
+                        {
+                            "time": base_time,
+                            "lat": lat,
+                            "lon": lon % 360.0,
+                            "scan_position": fov,
+                            "scan_angle": _fov_to_scan_angle(fov),
+                            "scan_line": _per_fov("scanLineNumber"),
+                            "solza": _per_fov("solarZenithAngle"),
+                            "solaza": _per_fov("solarAzimuth"),
+                            "satellite_za": _per_fov("satelliteZenithAngle"),
+                            "satellite_aza": _per_fov("bearingOrAzimuth"),
+                            "scan_quality": _per_fov("scanLevelQualityFlags"),
+                            "granule_quality": _per_fov("granuleLevelQualityFlags"),
+                        }
                     )
+                    values.append(np.asarray(task.modifier(bt), dtype=np.float64))
+                    qualities.append(np.nan_to_num(cqf).astype(np.uint32))
                 finally:
                     eccodes.codes_release(msgid)
 
-        if not tables:
-            return pd.DataFrame(columns=self.SCHEMA.names)
+        if not pieces:
+            return None
+        columns = {
+            name: np.concatenate([piece[name] for piece in pieces])
+            for name in pieces[0]
+        }
+        value = np.concatenate(values)
+        # Fill values (> 1e6 or < 0) are missing
+        value = np.where((value > 1e6) | (value < 0), np.nan, value)
+        return _ATMSFootprints(
+            columns=columns,
+            values=value,
+            quality=np.concatenate(qualities),
+            satellite=sat_name,
+        )
 
-        # Numpy columns above already carry the schema dtypes; one Arrow
-        # concat + to_pandas replaces per-row dict assembly and the
-        # column-by-column astype passes
-        return pa.concat_tables(tables).to_pandas()
+    def _long_frame(
+        self, footprints: _ATMSFootprints, task: _ATMSAsyncTask
+    ) -> pd.DataFrame:
+        """Long DataFrame, one row per (FOV, channel), FOV-major, of one file."""
+        n_channels = JPSSATMSLexicon.ATMS_NUM_CHANNELS
+        cols = footprints.columns
+        n_fov = cols["time"].size
+        flat = footprints.values.reshape(-1)
+        keep = np.isfinite(flat) & np.repeat(~np.isnat(cols["time"]), n_channels)
+        if not keep.any():
+            return pd.DataFrame(columns=self.SCHEMA.names)
+        n_out = int(keep.sum())
+
+        def rep(name: str, dtype: Any) -> np.ndarray:
+            return np.repeat(cols[name], n_channels)[keep].astype(dtype)
+
+        published = _publication_ns(task.publication_time)
+        # The long layout adds the sub-second position of each FOV in the scan
+        # line (~18 ms per FOV from the ATMS scan geometry, ATBD §3) to the
+        # scan-line time; the wide layout keeps the scan-line time of NCEP's dumps
+        offsets = np.array(
+            [
+                _fov_to_time_offset(float(f))
+                for f in np.nan_to_num(cols["scan_position"], nan=1)
+            ],
+            dtype="timedelta64[us]",
+        )
+        obs_time = cols["time"] + offsets.astype("timedelta64[ns]")
+        columns = {
+            "time": np.repeat(obs_time, n_channels)[keep].astype("datetime64[ms]"),
+            "class": np.full(n_out, "rad", dtype=object),
+            "lat": rep("lat", np.float32),
+            "lon": rep("lon", np.float32),
+            "scan_angle": rep("scan_angle", np.float32),
+            "sensor_index": np.tile(
+                np.arange(1, n_channels + 1, dtype=np.uint16), n_fov
+            )[keep],
+            "wavenumber": np.tile(_ATMS_CHANNEL_WAVENUMBER[:n_channels], n_fov)[keep],
+            "solza": rep("solza", np.float32),
+            "solaza": rep("solaza", np.float32),
+            "satellite_za": rep("satellite_za", np.float32),
+            "satellite_aza": rep("satellite_aza", np.float32),
+            "quality": footprints.quality.reshape(-1)[keep].astype(np.uint16),
+            "satellite": np.full(n_out, footprints.satellite, dtype=object),
+            "observation": flat[keep].astype(np.float32),
+            "variable": np.full(n_out, task.variable, dtype=object),
+            "scan_position": pa.array(
+                np.repeat(cols["scan_position"], n_channels)[keep], from_pandas=True
+            ).cast(pa.uint16()),
+            "scan_line": pa.array(
+                np.repeat(cols["scan_line"], n_channels)[keep], from_pandas=True
+            ).cast(pa.uint32()),
+            "publication_time": np.full(n_out, published, dtype="datetime64[ns]"),
+        }
+        return pa.table(
+            {
+                name: (
+                    pa.array(columns[name], type=self.SCHEMA.field(name).type)
+                    if not isinstance(columns[name], pa.Array)
+                    else columns[name]
+                )
+                for name in self.SCHEMA.names
+            }
+        ).to_pandas()
+
+    def _decode_bufr(
+        self,
+        path: str,
+        task: _ATMSAsyncTask,
+    ) -> pd.DataFrame:
+        """Decode a single ATMS BUFR file into a long DataFrame.
+
+        Each BUFR message contains *N* subsets (FOVs).  For each subset the
+        value array has *C* channel values, yielding ``N * C`` rows.
+        """
+        footprints = self._decode_footprints(path, task)
+        if footprints is None:
+            return pd.DataFrame(columns=self.SCHEMA.names)
+        return self._long_frame(footprints, task)
 
     # ------------------------------------------------------------------
     # File-name timestamp parsing

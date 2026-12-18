@@ -68,6 +68,8 @@ from earth2studio.data.utils_ir import (
 )
 from earth2studio.lexicon.base import E2STUDIO_SCHEMA, LexiconType
 from earth2studio.lexicon.nnja import NNJAObsSatLexicon
+from earth2studio.utils.time import normalize_time_tolerance
+from earth2studio.utils.type import TimeTolerance
 
 NCEP_CONVENTIONAL_PUBLIC_SCHEMA = pa.schema(
     [
@@ -1120,6 +1122,183 @@ def channel_axis(frame: pd.DataFrame, sensor: str) -> np.ndarray:
         Channel numbers, ascending
     """
     return np.array(frame.attrs["channels"][sensor], dtype=np.int64)
+
+
+# ──────────────────────────────────────────────────────────────────────────
+# Real-time satellite sources in the NNJA wide layout
+# ──────────────────────────────────────────────────────────────────────────
+
+PUBLICATION_TIME_FIELD = pa.field(
+    "publication_time",
+    pa.timestamp("ns"),
+    nullable=True,
+    metadata={
+        "description": (
+            "Time the provider published the file holding the observation (UTC): "
+            "its S3 LastModified or Data Store publication time"
+        )
+    },
+)
+
+
+def search_bounds(
+    search_tolerance: TimeTolerance | None,
+) -> tuple[timedelta, timedelta] | None:
+    """Publication-time offsets from a ``search_tolerance``, None for no bound."""
+    if search_tolerance is None:
+        return None
+    lower, upper = normalize_time_tolerance(search_tolerance)
+    return (
+        pd.to_timedelta(lower).to_pytimedelta(),
+        pd.to_timedelta(upper).to_pytimedelta(),
+    )
+
+
+def published_in_window(
+    published: datetime | None,
+    time: datetime,
+    bounds: tuple[timedelta, timedelta] | None,
+    now: datetime,
+) -> bool:
+    """Whether a file published at ``published`` is eligible for request ``time``:
+    within ``[time + lower, min(now, time + upper)]`` of the search bounds, the
+    publication window of :class:`~earth2studio.data.WIS2ObsConv`. Always True
+    without bounds or a publication time."""
+    if bounds is None or published is None:
+        return True
+    return time + bounds[0] <= published <= min(now, time + bounds[1])
+
+
+_SIX_HOURS_NS = 6 * 3600 * 10**9
+_THREE_HOURS_NS = 3 * 3600 * 10**9
+
+
+def synoptic_cycle(time: np.ndarray) -> np.ndarray:
+    """The six-hourly NCEP dump cycle of each observation time.
+
+    A cycle ``C`` holds observations in ``[C - 3h, C + 3h)``, the window of NCEP's
+    GDAS dumps, so a real-time footprint gets the ``cycle_time`` of the dump file
+    it would be in.
+
+    Parameters
+    ----------
+    time : np.ndarray
+        Observation times, ``datetime64``
+
+    Returns
+    -------
+    np.ndarray
+        ``datetime64[ns]`` cycle times, NaT where ``time`` is NaT
+    """
+    time = np.asarray(time, dtype="datetime64[ns]")
+    ns = time.astype(np.int64)
+    cycle = ((ns + _THREE_HOURS_NS) // _SIX_HOURS_NS) * _SIX_HOURS_NS
+    out = cycle.astype("datetime64[ns]")
+    out[np.isnat(time)] = np.datetime64("NaT")
+    return out
+
+
+def naive_utc(value: datetime | np.datetime64 | str | None) -> datetime | None:
+    """``value`` as a naive UTC datetime (aware values are converted), None kept."""
+    if value is None:
+        return None
+    stamp = pd.Timestamp(value)
+    if stamp.tzinfo is not None:
+        stamp = stamp.tz_convert("UTC").tz_localize(None)
+    return stamp.to_pydatetime()
+
+
+def publication_ns(value: Any) -> np.datetime64:
+    """An availability time as ``datetime64[ns]``, NaT when unknown."""
+    if not isinstance(value, (datetime, np.datetime64, pd.Timestamp)):
+        return np.datetime64("NaT", "ns")
+    return np.datetime64(naive_utc(value), "ns")
+
+
+def sat_wide_output_schema(
+    sensor: str, variables: Sequence[str], channels: Collection[int] | None
+) -> pa.Schema:
+    """Wide schema of a real-time satellite source: the NNJA wide schema of
+    ``sensor`` (see :func:`_sat_wide_schema`) holding the observation columns of
+    ``variables`` only, plus ``publication_time``."""
+    schema = _wide_schema(_sat_wide_schema(sensor, channels), variables)
+    return schema.append(PUBLICATION_TIME_FIELD)
+
+
+def sat_wide_table(
+    schema: pa.Schema,
+    footprint: Mapping[str, Any],
+    observations: Mapping[str, np.ndarray],
+    quality: np.ndarray | None = None,
+) -> pa.Table:
+    """Assemble a wide satellite table in ``schema``, one row per footprint.
+
+    Parameters
+    ----------
+    schema : pa.Schema
+        Output schema, from :func:`sat_wide_output_schema`
+    footprint : Mapping[str, Any]
+        Footprint columns (numpy arrays or Arrow arrays), one value per footprint.
+        Columns of ``schema`` not given are null; ``cycle_time`` defaults to
+        :func:`synoptic_cycle` of ``time``.
+    observations : Mapping[str, np.ndarray]
+        ``(footprint, channel)`` values per variable, NaN where missing
+    quality : np.ndarray | None, optional
+        ``(footprint, channel)`` quality flags, by default None (all zero)
+
+    Returns
+    -------
+    pa.Table
+        Wide table
+    """
+    columns = dict(footprint)
+    n = len(columns["time"])
+    if "cycle_time" not in columns:
+        columns["cycle_time"] = synoptic_cycle(np.asarray(columns["time"]))
+    arrays = []
+    for field in schema:
+        name = field.name
+        if name.startswith("observation_") or name == "quality":
+            if name == "quality":
+                width = field.type.list_size
+                values = (
+                    np.zeros((n, width), dtype=np.uint32)
+                    if quality is None
+                    else np.asarray(quality, dtype=np.uint32)
+                )
+                flat = pa.array(values.reshape(-1), type=field.type.value_type)
+            else:
+                values = np.asarray(
+                    observations[name.removeprefix("observation_")], dtype=np.float32
+                )
+                # NaN, not null, in a missing slot: list columns stay null-free
+                flat = pa.array(values.reshape(-1), type=field.type.value_type)
+            arrays.append(pa.FixedSizeListArray.from_arrays(flat, type=field.type))
+            continue
+        if name not in columns:
+            arrays.append(pa.nulls(n, field.type))
+            continue
+        value = columns[name]
+        if isinstance(value, (pa.Array, pa.ChunkedArray)):
+            arrays.append(value.cast(field.type))
+            continue
+        value = np.asarray(value)
+        if pa.types.is_timestamp(field.type):
+            value = value.astype("datetime64[ns]")
+            arrays.append(pa.array(value, type=field.type, from_pandas=True))
+        elif pa.types.is_floating(field.type):
+            arrays.append(
+                pa.array(value.astype(np.float64), from_pandas=True).cast(field.type)
+            )
+        elif value.dtype.kind == "f":
+            # Integer columns decoded as float: NaN is a null
+            missing = np.isnan(value)
+            arrays.append(
+                pa.array(np.where(missing, 0, value), mask=missing).cast(field.type)
+            )
+        else:
+            arrays.append(pa.array(value).cast(field.type))
+    return pa.Table.from_arrays(arrays, schema=schema)
 
 
 def _is_list(arrow_type: pa.DataType) -> bool:

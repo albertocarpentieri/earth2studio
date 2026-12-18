@@ -26,7 +26,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
 import h5py
 import numpy as np
@@ -40,10 +40,22 @@ from earth2studio.data.utils import (
     datasource_cache_root,
     gather_with_concurrency,
     obstore_fetch_to_cache,
-    obstore_list_prefix,
+    obstore_list_prefix_modified,
     obstore_store_from_url,
     prep_data_inputs,
     radiance_to_bt,
+)
+from earth2studio.data.utils_ncep import (
+    PUBLICATION_TIME_FIELD,
+    SAT_CHANNELS,
+    _validate_layout,
+    publication_ns,
+    published_in_window,
+    resolve_output_schema,
+    sat_wide_output_schema,
+    sat_wide_table,
+    search_bounds,
+    to_dataframe,
 )
 from earth2studio.lexicon.base import E2STUDIO_SCHEMA
 from earth2studio.lexicon.jpss import JPSSCrISLexicon
@@ -86,6 +98,10 @@ _CRIS_NUM_CHANNELS: int = (
 
 _CRIS_NUM_FOR: int = 30  # Fields of Regard per scan line
 _CRIS_NUM_FOV: int = 9  # Fields of View per FOR (3x3 detector array)
+
+# Listing pad before a request window: a granule (32 s) whose name time is just
+# before the window still holds footprints inside it
+_GRANULE_PAD = timedelta(minutes=1)
 
 # Nominal CrIS look-angle geometry. The FOR center advances across the scan,
 # while each detector FOV is offset by the rotating 3x3 focal-plane geometry.
@@ -314,6 +330,7 @@ _SDR_QF_KEYS = {
     "QF1": f"{_SDR_GROUP}/QF1_SCAN_CRISSDR",  # shape (n_scan,)
     "QF2": f"{_SDR_GROUP}/QF2_CRISSDR",  # shape (n_scan, 9, 3)
     "QF3": f"{_SDR_GROUP}/QF3_CRISSDR",  # shape (n_scan, 30, 9, 3)
+    "QF4": f"{_SDR_GROUP}/QF4_CRISSDR",  # shape (n_scan, 30, 9, 3)
 }
 
 # HDF5 dataset paths in GEO files (CrIS-SDR-GEO)
@@ -335,6 +352,18 @@ _GEO_GRANULE_GROUP = "Data_Products/CrIS-SDR-GEO/CrIS-SDR-GEO_Gran_0"
 # 1958-01-01 epoch, not elapsed UTC microseconds. NOAA JPSS CDFCB-X Vol. I,
 # Revision F, section 3.3.1:
 # https://www.nesdis.noaa.gov/s3/2024-01/474-00001-01_JPSS-CDFCB-X-Vol-I_F.pdf
+
+
+def _nfqf(qf3: np.ndarray, qf4: np.ndarray) -> np.ndarray:
+    """NESDIS BUFR field-of-view quality flags (NFQF, 0-33-077) per footprint and
+    band, from the SDR ``QF3`` / ``QF4`` flags, as in the NCEP ``crisf4`` dumps.
+
+    Bit 10 (LSB = 0) carries ``QF4`` bit 0, which NESDIS sets on every NOAA-21
+    footprint (the ``crisf4`` dump agrees footprint by footprint); bits 14-15 the
+    SDR quality of ``QF3`` bits 0-1 (degraded, invalid), the bits GDAS-trained
+    models read as a bad footprint. Other NFQF bits are left unset.
+    """
+    return ((qf3.astype(np.uint32) & 0x3) << 14) | ((qf4.astype(np.uint32) & 0x1) << 10)
 
 
 def _hdf_text(value: Any, attribute: str) -> str:
@@ -401,6 +430,7 @@ class _CrISAsyncTask:
     satellite: str
     variable: str
     modifier: Callable[[Any], Any]
+    publication_time: datetime | None = None
 
 
 @dataclass
@@ -422,6 +452,11 @@ class _CrISDecodedGranule:
     source_uri: str
     satellite: str
     variable: str
+    publication_time: datetime | None = None
+    # NESDIS BUFR field-of-view quality (NFQF, 0-33-077) bits, see _nfqf
+    fov_quality: np.ndarray | None = None  # (n_valid, 3) per band
+    # SDR scan quality (QF1) of each footprint's scan
+    scan_quality: np.ndarray | None = None
 
 
 class JPSS_CRIS:
@@ -474,6 +509,14 @@ class JPSS_CRIS:
     - **SWIR** channels 1586--1587 (0-based) → sensor_chan 0 (guard; not in GSI)
     - **SWIR** channels 1588--2220 (0-based) → sensor_chan 1579--2211
     - **SWIR** channels 2221--2222 (0-based) → sensor_chan 0 (guard; not in GSI)
+
+    Both layouts carry ``publication_time``, the later S3 LastModified of a
+    granule's SDR and GEO files: the time it became available. With
+    ``layout="wide"`` and the variable ``cris`` (an alias of ``crisfsr``) the
+    frame stands in for the NNJA/GDAS CrIS stream of
+    [`HealDAv2`][earth2studio.models.da.HealDAv2]; ``cycle_time`` is the
+    six-hourly GDAS cycle whose dump window ``[cycle - 3h, cycle + 3h)`` holds the
+    footprint.
 
     Data is stored as paired HDF5 files on S3:
 
@@ -530,6 +573,18 @@ class JPSS_CRIS:
         inversion and long-format expansion.  By default None, all channels
         are returned; for ``apodize=False`` this includes the 12 guard channels
         whose ``sensor_index`` is 0.
+    layout : {"long", "wide"}, optional
+        ``"long"``: one row per FOV and channel; ``"wide"``: one row per FOV in the
+        columns of a wide :class:`~earth2studio.data.NNJAObsSat` CrIS frame
+        (``scan_position`` the FOR, ``detector`` the FOV, ``observation_cris`` the
+        brightness temperatures over ``sensor_indices``, by default the 431
+        channels of NCEP's ``crisf4`` dump), by default "long". Needs
+        ``apodize=True`` and one variable.
+    search_tolerance : TimeTolerance | None, optional
+        Publication-time offsets from the requested time, independent of
+        ``time_tolerance``: a granule is read for a requested time only if the
+        later S3 LastModified of its SDR and GEO files lies in
+        ``[time + lower, min(now, time + upper)]``. By default None (no bound).
 
     Warning
     -------
@@ -603,6 +658,7 @@ class JPSS_CRIS:
             pa.field("satellite", pa.string()),
             pa.field("observation", pa.float32()),
             pa.field("variable", pa.string()),
+            PUBLICATION_TIME_FIELD,
         ]
     )
 
@@ -618,6 +674,8 @@ class JPSS_CRIS:
         max_workers: int = 24,
         retries: int = 3,
         sensor_indices: list[int] | np.ndarray | None = None,
+        layout: Literal["long", "wide"] = "long",
+        search_tolerance: TimeTolerance | None = None,
     ) -> None:
         if satellites is None:
             satellites = list(self.VALID_SATELLITES)
@@ -637,6 +695,17 @@ class JPSS_CRIS:
         self._retries = retries
         self.async_timeout = async_timeout
         self._tmp_cache_hash: str | None = None
+        self._layout = _validate_layout(layout)
+        self._search_bounds = search_bounds(search_tolerance)
+        if self._layout == "wide":
+            if not apodize:
+                raise ValueError(
+                    'layout="wide" returns the Hamming-apodized channels of NCEP\'s '
+                    "CrIS dumps; it needs apodize=True"
+                )
+            if sensor_indices is None:
+                # The channels of NCEP's crisf4 dump, as a wide NNJAObsSat frame
+                sensor_indices = list(SAT_CHANNELS["cris"])
 
         if sensor_indices is None:
             self._sensor_indices: np.ndarray | None = None
@@ -669,7 +738,9 @@ class JPSS_CRIS:
         # Memoized S3 day-directory listings keyed by bucket then prefix.
         # Only day directories that can no longer gain files are cached so
         # near-real-time polling still sees newly arriving granules.
-        self._listing_caches: dict[str, dict[str, list[str]]] = {}
+        self._listing_caches: dict[
+            str, dict[str, list[tuple[str, datetime | None]]]
+        ] = {}
 
         lower, upper = normalize_time_tolerance(time_tolerance)
         self._tolerance_lower = pd.to_timedelta(lower).to_pytimedelta()
@@ -768,9 +839,7 @@ class JPSS_CRIS:
             await self._async_init()
 
         time_list, variable_list = prep_data_inputs(time, variable)
-        schema = self.resolve_fields(fields)
         self._validate_time(time_list)
-        pathlib.Path(self.cache).mkdir(parents=True, exist_ok=True)
 
         # Validate variables
         for v in variable_list:
@@ -779,6 +848,20 @@ class JPSS_CRIS:
             except KeyError:
                 logger.error(f"Variable id {v} not found in JPSS CrIS lexicon")
                 raise
+        if self._layout == "wide":
+            if len(variable_list) != 1:
+                raise ValueError(
+                    'layout="wide" returns one variable, the CrIS brightness '
+                    f"temperature; got {variable_list}"
+                )
+            schema = resolve_output_schema(
+                sat_wide_output_schema("cris", ["cris"], self._sensor_indices),
+                fields,
+                class_name=type(self).__name__,
+            )
+        else:
+            schema = self.resolve_fields(fields)
+        pathlib.Path(self.cache).mkdir(parents=True, exist_ok=True)
 
         # Discover and download HDF5 file pairs within tolerance windows
         tasks = await self._create_tasks(time_list, variable_list)
@@ -798,6 +881,8 @@ class JPSS_CRIS:
         )
 
         # Decode and compile
+        if self._layout == "wide":
+            return self._compile_wide(tasks, schema)
         df = self._compile_dataframe(tasks, schema)
         return df
 
@@ -817,6 +902,7 @@ class JPSS_CRIS:
         SDR and GEO directory listings are issued concurrently.
         """
         tasks: list[_CrISAsyncTask] = []
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
 
         for v in variable_list:
             _, modifier = JPSSCrISLexicon[v]  # type: ignore
@@ -856,13 +942,13 @@ class JPSS_CRIS:
                         # Issue both listings concurrently. obstore lists a
                         # missing prefix as empty rather than raising.
                         sdr_listing, geo_listing = await asyncio.gather(
-                            obstore_list_prefix(
+                            obstore_list_prefix_modified(
                                 store,
                                 sdr_prefix,
                                 cache=listing_cache,
                                 cacheable=cacheable,
                             ),
-                            obstore_list_prefix(
+                            obstore_list_prefix_modified(
                                 store,
                                 geo_prefix,
                                 cache=listing_cache,
@@ -879,13 +965,16 @@ class JPSS_CRIS:
 
                         # Build GEO lookup keyed by granule key
                         # (values are bucket-relative object keys)
-                        geo_lookup: dict[str, str] = {}
-                        for gkey in geo_listing:
+                        geo_lookup: dict[str, tuple[str, datetime | None]] = {}
+                        for gkey, gmodified in geo_listing:
                             gname = gkey.rsplit("/", 1)[-1]
                             if gname.startswith("GCRSO_"):
-                                geo_lookup[self._granule_key(gname)] = gkey
+                                geo_lookup[self._granule_key(gname)] = (
+                                    gkey,
+                                    gmodified,
+                                )
 
-                        for key in sdr_listing:
+                        for key, modified in sdr_listing:
                             fname = key.rsplit("/", 1)[-1]
                             if not fname.startswith("SCRIF_"):
                                 continue
@@ -893,20 +982,35 @@ class JPSS_CRIS:
                             file_time = self._parse_filename_time(fname)
                             if file_time is None:
                                 continue
-                            if tmin <= file_time <= tmax:
+                            # A granule (32 s) starting just before the window
+                            # still holds footprints inside it; footprints are
+                            # filtered on their own time when decoding
+                            if tmin - _GRANULE_PAD <= file_time <= tmax:
                                 sdr_key = self._granule_key(fname)
                                 if sdr_key not in geo_lookup:
                                     logger.warning(f"No matching GEO file for {fname}")
                                     continue
+                                geo_key, geo_modified = geo_lookup[sdr_key]
+                                # The granule is usable once both files are
+                                # published
+                                stamps = [
+                                    m for m in (modified, geo_modified) if m is not None
+                                ]
+                                published = max(stamps) if stamps else None
+                                if not published_in_window(
+                                    published, t, self._search_bounds, now
+                                ):
+                                    continue
                                 tasks.append(
                                     _CrISAsyncTask(
                                         sdr_uri=f"s3://{bucket}/{key}",
-                                        geo_uri=f"s3://{bucket}/{geo_lookup[sdr_key]}",
+                                        geo_uri=f"s3://{bucket}/{geo_key}",
                                         datetime_min=tmin,
                                         datetime_max=tmax,
                                         satellite=sat,
                                         variable=v,
                                         modifier=modifier,
+                                        publication_time=published,
                                     )
                                 )
 
@@ -954,7 +1058,164 @@ class JPSS_CRIS:
         tasks: list[_CrISAsyncTask],
         schema: pa.Schema,
     ) -> pd.DataFrame:
-        """Decode cached HDF5 files and assemble the output DataFrame.
+        """Decode cached HDF5 files and assemble the long output DataFrame.
+
+        The decoded, deduplicated footprints of :meth:`_decoded_footprints` are
+        expanded to one row per channel per FOV.
+        """
+        fp = self._decoded_footprints(tasks)
+        if fp is None:
+            return pd.DataFrame(columns=schema.names)
+        all_lat = fp["lat"]
+        all_lon = fp["lon"]
+        all_scan_line = fp["scan_line"]
+        all_field_of_regard = fp["field_of_regard"]
+        all_field_of_view = fp["field_of_view"]
+        all_sat_za = fp["sat_za"]
+        all_sat_aza = fp["sat_aza"]
+        all_sol_za = fp["sol_za"]
+        all_sol_aza = fp["sol_aza"]
+        all_quality = fp["quality"]
+        all_times = fp["times"]
+        all_brightness_temperature = fp["brightness_temperature"]
+        all_sat = fp["satellite"]
+        all_var = fp["variable"]
+        all_published = fp["publication_time"]
+        n_total = len(all_lat)
+        n_channels = all_brightness_temperature.shape[1]
+
+        # --- Expand to long-format using PyArrow for efficiency ---
+        n_rows = n_total * n_channels
+        all_scan_angle = _nominal_cris_scan_angle(
+            all_field_of_regard, all_field_of_view
+        )
+
+        # The compact decoder has already applied this source-ordered projection.
+        _, sensor_chan, wavenumber = self._channel_projection()
+        if len(sensor_chan) != n_channels:
+            raise RuntimeError("Decoded CrIS channels do not match the projection")
+
+        arrs: dict[str, pa.Array] = {
+            "time": pa.array(np.repeat(all_times, n_channels), type=pa.timestamp("ns")),
+            "class": pa.DictionaryArray.from_arrays(
+                np.zeros(n_rows, dtype=np.int8), ["rad"]
+            ),
+            "lat": pa.array(np.repeat(all_lat, n_channels), type=pa.float32()),
+            "lon": pa.array(np.repeat(all_lon, n_channels), type=pa.float32()),
+            "scan_angle": pa.array(
+                np.repeat(all_scan_angle, n_channels), type=pa.float32()
+            ),
+            "scan_line": pa.array(
+                np.repeat(all_scan_line, n_channels), type=pa.uint32()
+            ),
+            "field_of_regard": pa.array(
+                np.repeat(all_field_of_regard, n_channels), type=pa.uint16()
+            ),
+            "field_of_view": pa.array(
+                np.repeat(all_field_of_view, n_channels), type=pa.uint16()
+            ),
+            "sensor_index": pa.array(
+                np.tile(sensor_chan, n_total),
+                type=pa.uint16(),
+            ),
+            "wavenumber": pa.array(
+                np.tile(wavenumber, n_total),
+                type=pa.float64(),
+            ),
+            "solza": pa.array(np.repeat(all_sol_za, n_channels), type=pa.float32()),
+            "solaza": pa.array(np.repeat(all_sol_aza, n_channels), type=pa.float32()),
+            "satellite_za": pa.array(
+                np.repeat(all_sat_za, n_channels), type=pa.float32()
+            ),
+            "satellite_aza": pa.array(
+                np.repeat(all_sat_aza, n_channels), type=pa.float32()
+            ),
+            "quality": pa.array(np.repeat(all_quality, n_channels), type=pa.uint16()),
+            "observation": pa.array(
+                all_brightness_temperature.ravel(), type=pa.float32()
+            ),
+            "publication_time": pa.array(
+                np.repeat(all_published, n_channels), type=pa.timestamp("ns")
+            ),
+        }
+
+        # Build satellite and variable using DictionaryArray for memory
+        unique_sats = list(dict.fromkeys(all_sat))
+        sat_codes = {s: i for i, s in enumerate(unique_sats)}
+        sat_indices: np.ndarray = np.repeat(
+            np.array([sat_codes[s] for s in all_sat], dtype=np.int8), n_channels
+        )
+        arrs["satellite"] = pa.DictionaryArray.from_arrays(sat_indices, unique_sats)
+
+        unique_vars = list(dict.fromkeys(all_var))
+        var_codes = {v: i for i, v in enumerate(unique_vars)}
+        var_indices: np.ndarray = np.repeat(
+            np.array([var_codes[v] for v in all_var], dtype=np.int8), n_channels
+        )
+        arrs["variable"] = pa.DictionaryArray.from_arrays(var_indices, unique_vars)
+
+        # Select only schema-requested columns
+        schema_names = [n for n in schema.names if n in arrs]
+        tbl = pa.table({n: arrs[n] for n in schema_names})
+        result = tbl.to_pandas()
+
+        result.attrs["source"] = self.SOURCE_ID
+        return result
+
+    def _compile_wide(
+        self,
+        tasks: list[_CrISAsyncTask],
+        schema: pa.Schema,
+    ) -> pd.DataFrame:
+        """Decode cached HDF5 files into the wide output, one row per footprint.
+
+        Columns follow a wide ``NNJAObsSat`` CrIS frame: ``scan_position`` is the
+        field of regard, ``detector`` the field of view within it, ``quality`` the
+        NESDIS field-of-view quality flag (NFQF, see :func:`_nfqf`) of each
+        channel's band, ``scan_quality`` the SDR scan quality (QF1) and
+        ``observation_cris`` the brightness temperature.
+        """
+        fp = self._decoded_footprints(tasks)
+        if fp is None:
+            return to_dataframe(schema.empty_table(), schema, self.SOURCE_ID)
+        n = len(fp["lat"])
+        columns = {
+            "time": fp["times"],
+            "class": np.full(n, "rad"),
+            "lat": fp["lat"],
+            "lon": fp["lon"],
+            "scan_position": fp["field_of_regard"],
+            "scan_line": fp["scan_line"],
+            "detector": fp["field_of_view"],
+            "solza": fp["sol_za"],
+            "solaza": fp["sol_aza"],
+            "satellite_za": fp["sat_za"],
+            "satellite_aza": fp["sat_aza"],
+            "satellite": fp["satellite"],
+            "publication_time": fp["publication_time"],
+            "scan_quality": fp["scan_quality"],
+        }
+        # Band (LW, MW, SW) of each output channel
+        channels = np.asarray(self._sensor_indices)
+        band = np.searchsorted(
+            [_CRIS_NUM_SCIENCE_LW, _CRIS_NUM_SCIENCE_LW + _CRIS_NUM_SCIENCE_MW],
+            np.asarray(channels),
+            side="left",
+        )
+        quality = fp["fov_quality"][:, band]
+        table = sat_wide_table(
+            schema,
+            columns,
+            {"cris": fp["brightness_temperature"]},
+            quality,
+        )
+        table = table.sort_by([("satellite", "ascending"), ("time", "ascending")])
+        return to_dataframe(table, schema, self.SOURCE_ID)
+
+    def _decoded_footprints(
+        self, tasks: list[_CrISAsyncTask]
+    ) -> dict[str, np.ndarray] | None:
+        """Decode cached HDF5 files into deduplicated per-footprint arrays.
 
         HDF5 decoding is parallelised across threads.  Both h5py I/O and
         numpy compute release the GIL, so threads give effective speedup
@@ -996,7 +1257,7 @@ class JPSS_CRIS:
         granules = [g for g in results if g is not None]
 
         if not granules:
-            return pd.DataFrame(columns=schema.names)
+            return None
 
         # --- Batch: concatenate compact spatial arrays across granules ---
         all_lat = np.concatenate([g.lat for g in granules])
@@ -1013,9 +1274,34 @@ class JPSS_CRIS:
         all_brightness_temperature = np.concatenate(
             [g.brightness_temperature for g in granules]
         )  # (N, n_channels)
+        all_published = np.concatenate(
+            [
+                np.full(g.lat.shape[0], publication_ns(g.publication_time))
+                for g in granules
+            ]
+        )
+        all_fov_quality = np.concatenate(
+            [
+                (
+                    np.zeros((g.lat.shape[0], 3), dtype=np.uint32)
+                    if g.fov_quality is None
+                    else g.fov_quality
+                )
+                for g in granules
+            ]
+        )
+        all_scan_quality = np.concatenate(
+            [
+                (
+                    np.zeros(g.lat.shape[0], dtype=np.uint32)
+                    if g.scan_quality is None
+                    else g.scan_quality
+                )
+                for g in granules
+            ]
+        )
 
         n_total = len(all_lat)
-        n_channels = all_brightness_temperature.shape[1]
 
         # Build satellite/variable arrays for dedup support
         # (each granule may have different satellite)
@@ -1090,82 +1376,29 @@ class JPSS_CRIS:
             all_brightness_temperature = all_brightness_temperature[keep_idx]
             all_sat = all_sat[keep_idx]
             all_var = all_var[keep_idx]
-            n_total = len(keep_idx)
+            all_published = all_published[keep_idx]
+            all_fov_quality = all_fov_quality[keep_idx]
+            all_scan_quality = all_scan_quality[keep_idx]
 
-        # --- Expand to long-format using PyArrow for efficiency ---
-        n_rows = n_total * n_channels
-        all_scan_angle = _nominal_cris_scan_angle(
-            all_field_of_regard, all_field_of_view
-        )
-
-        # The compact decoder has already applied this source-ordered projection.
-        _, sensor_chan, wavenumber = self._channel_projection()
-        if len(sensor_chan) != n_channels:
-            raise RuntimeError("Decoded CrIS channels do not match the projection")
-
-        arrs: dict[str, pa.Array] = {
-            "time": pa.array(np.repeat(all_times, n_channels), type=pa.timestamp("ns")),
-            "class": pa.DictionaryArray.from_arrays(
-                np.zeros(n_rows, dtype=np.int8), ["rad"]
-            ),
-            "lat": pa.array(np.repeat(all_lat, n_channels), type=pa.float32()),
-            "lon": pa.array(np.repeat(all_lon, n_channels), type=pa.float32()),
-            "scan_angle": pa.array(
-                np.repeat(all_scan_angle, n_channels), type=pa.float32()
-            ),
-            "scan_line": pa.array(
-                np.repeat(all_scan_line, n_channels), type=pa.uint32()
-            ),
-            "field_of_regard": pa.array(
-                np.repeat(all_field_of_regard, n_channels), type=pa.uint16()
-            ),
-            "field_of_view": pa.array(
-                np.repeat(all_field_of_view, n_channels), type=pa.uint16()
-            ),
-            "sensor_index": pa.array(
-                np.tile(sensor_chan, n_total),
-                type=pa.uint16(),
-            ),
-            "wavenumber": pa.array(
-                np.tile(wavenumber, n_total),
-                type=pa.float64(),
-            ),
-            "solza": pa.array(np.repeat(all_sol_za, n_channels), type=pa.float32()),
-            "solaza": pa.array(np.repeat(all_sol_aza, n_channels), type=pa.float32()),
-            "satellite_za": pa.array(
-                np.repeat(all_sat_za, n_channels), type=pa.float32()
-            ),
-            "satellite_aza": pa.array(
-                np.repeat(all_sat_aza, n_channels), type=pa.float32()
-            ),
-            "quality": pa.array(np.repeat(all_quality, n_channels), type=pa.uint16()),
-            "observation": pa.array(
-                all_brightness_temperature.ravel(), type=pa.float32()
-            ),
+        return {
+            "lat": all_lat,
+            "lon": all_lon,
+            "scan_line": all_scan_line,
+            "field_of_regard": all_field_of_regard,
+            "field_of_view": all_field_of_view,
+            "sat_za": all_sat_za,
+            "sat_aza": all_sat_aza,
+            "sol_za": all_sol_za,
+            "sol_aza": all_sol_aza,
+            "quality": all_quality,
+            "fov_quality": all_fov_quality,
+            "scan_quality": all_scan_quality,
+            "times": all_times,
+            "brightness_temperature": all_brightness_temperature,
+            "satellite": all_sat,
+            "variable": all_var,
+            "publication_time": all_published,
         }
-
-        # Build satellite and variable using DictionaryArray for memory
-        unique_sats = list(dict.fromkeys(all_sat))
-        sat_codes = {s: i for i, s in enumerate(unique_sats)}
-        sat_indices: np.ndarray = np.repeat(
-            np.array([sat_codes[s] for s in all_sat], dtype=np.int8), n_channels
-        )
-        arrs["satellite"] = pa.DictionaryArray.from_arrays(sat_indices, unique_sats)
-
-        unique_vars = list(dict.fromkeys(all_var))
-        var_codes = {v: i for i, v in enumerate(unique_vars)}
-        var_indices: np.ndarray = np.repeat(
-            np.array([var_codes[v] for v in all_var], dtype=np.int8), n_channels
-        )
-        arrs["variable"] = pa.DictionaryArray.from_arrays(var_indices, unique_vars)
-
-        # Select only schema-requested columns
-        schema_names = [n for n in schema.names if n in arrs]
-        tbl = pa.table({n: arrs[n] for n in schema_names})
-        result = tbl.to_pandas()
-
-        result.attrs["source"] = self.SOURCE_ID
-        return result
 
     def _decode_hdf5(
         self,
@@ -1223,13 +1456,19 @@ class JPSS_CRIS:
             rad_mw = _read_hdf_dataset(sdr, _SDR_RADIANCE_KEYS["MW"], valid_scans)
             rad_sw = _read_hdf_dataset(sdr, _SDR_RADIANCE_KEYS["SW"], valid_scans)
 
+            qf_shape = (len(valid_scans), _CRIS_NUM_FOR, _CRIS_NUM_FOV, 3)
             try:
                 qf3 = _read_hdf_dataset(sdr, _SDR_QF_KEYS["QF3"], valid_scans)
             except KeyError:
-                qf3 = np.zeros(
-                    (len(valid_scans), _CRIS_NUM_FOR, _CRIS_NUM_FOV, 3),
-                    dtype=np.uint8,
-                )
+                qf3 = np.zeros(qf_shape, dtype=np.uint8)
+            try:
+                qf4 = _read_hdf_dataset(sdr, _SDR_QF_KEYS["QF4"], valid_scans)
+            except KeyError:
+                qf4 = np.zeros(qf3.shape, dtype=np.uint8)
+            try:
+                qf1 = _read_hdf_dataset(sdr, _SDR_QF_KEYS["QF1"], valid_scans)
+            except KeyError:
+                qf1 = np.zeros(len(valid_scans), dtype=np.uint8)
 
             lat = _read_hdf_dataset(geo, _GEO_KEYS["lat"], valid_scans)
             lon = _read_hdf_dataset(geo, _GEO_KEYS["lon"], valid_scans)
@@ -1258,7 +1497,7 @@ class JPSS_CRIS:
             | (qf3[:, :, :, 1].astype(np.uint16) << 4)
             | (qf3[:, :, :, 2].astype(np.uint16) << 8)
         )
-        del qf3
+        qf3_raw = qf3
 
         # Flatten spatial dims
         lat_flat: np.ndarray = lat.reshape(-1).astype(np.float32)
@@ -1309,6 +1548,10 @@ class JPSS_CRIS:
         sol_za_valid = sol_za.reshape(-1)[valid_spatial].astype(np.float32)
         sol_aza_valid = sol_aza.reshape(-1)[valid_spatial].astype(np.float32)
         qf_valid = qf_combined.reshape(-1)[valid_spatial].astype(np.uint16)
+        fov_quality_valid = _nfqf(qf3_raw, qf4).reshape(-1, 3)[valid_spatial]
+        scan_quality_valid = np.repeat(np.asarray(qf1, dtype=np.uint32), n_for * n_fov)[
+            valid_spatial
+        ]
 
         # Radiance: (n_valid, n_channels)
         radiance_valid = radiance.reshape(n_spatial, n_channels)[valid_spatial]
@@ -1355,6 +1598,9 @@ class JPSS_CRIS:
             source_uri=task.sdr_uri,
             satellite=task.satellite,
             variable=task.variable,
+            publication_time=task.publication_time,
+            fov_quality=fov_quality_valid,
+            scan_quality=scan_quality_valid,
         )
 
     @staticmethod

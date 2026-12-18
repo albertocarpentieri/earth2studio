@@ -307,8 +307,12 @@ class JPSSLexicon(metaclass=LexiconType):
 class JPSSATMSLexicon(metaclass=LexiconType):
     """Lexicon for JPSS ATMS (Advanced Technology Microwave Sounder) data source.
 
-    This lexicon maps the ``atms`` variable to an identity modifier for brightness
-    temperature observations in Kelvin.  Individual channels (1-22) are distinguished
+    This lexicon maps the ``atms`` variable to the brightness temperature (BUFR
+    0-12-163) and ``atms_antenna_temperature`` to the antenna temperature (BUFR
+    0-12-066) of the NOAA ATMS BUFR files, both in Kelvin.  The antenna temperature is
+    the ``TMANT`` field of NCEP's GDAS ``atms`` dump, which the NNJA archive (and
+    HealDA, trained on it) reads; the brightness temperature adds the antenna
+    pattern correction.  Individual channels (1-22) are distinguished
     by the ``sensor_index`` column of the returned DataFrame, following the same
     convention used by [`UFSObsSat`][earth2studio.data.UFSObsSat].
 
@@ -366,6 +370,7 @@ class JPSSATMSLexicon(metaclass=LexiconType):
 
     VOCAB: dict[str, str] = {
         "atms": "brightnessTemperature",
+        "atms_antenna_temperature": "antennaTemperature",
     }
 
     @classmethod
@@ -375,14 +380,14 @@ class JPSSATMSLexicon(metaclass=LexiconType):
         Parameters
         ----------
         val : str
-            Standardized variable name (``atms``)
+            Standardized variable name (``atms`` or ``atms_antenna_temperature``)
 
         Returns
         -------
         tuple[str, Callable]
             Tuple containing:
-            - BUFR key name for brightness temperature
-            - Modifier function (identity -- brightness temperature in K)
+            - BUFR key name of the brightness or antenna temperature
+            - Modifier function (identity -- temperature in K)
         """
         if val not in cls.VOCAB:
             raise KeyError(f"Variable {val} not found in ATMS lexicon")
@@ -468,6 +473,9 @@ class JPSSCrISLexicon(metaclass=LexiconType):
 
     VOCAB: dict[str, str] = {
         "crisfsr": "spectralRadiance",
+        # The NNJA/GDAS variable name of the same brightness temperatures, as
+        # ``NNJAObsSat`` and ``HealDAv2`` request them
+        "cris": "spectralRadiance",
     }
 
     @classmethod
@@ -477,7 +485,7 @@ class JPSSCrISLexicon(metaclass=LexiconType):
         Parameters
         ----------
         val : str
-            Standardised variable name (``crisfsr``)
+            Standardised variable name (``crisfsr``, or its NNJA name ``cris``)
 
         Returns
         -------

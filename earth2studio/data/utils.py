@@ -1471,6 +1471,63 @@ async def obstore_list_prefix(
     return paths
 
 
+async def obstore_list_prefix_modified(
+    store: AsyncListableStore,
+    prefix: str,
+    cache: dict[str, list[tuple[str, datetime | None]]] | None = None,
+    cacheable: bool = True,
+    retries: int = 2,
+) -> list[tuple[str, datetime | None]]:
+    """Lists object keys under a prefix with their last-modified times.
+
+    Same as :func:`obstore_list_prefix`, but each key comes with the time the
+    object was last written (S3 ``LastModified``), the time a near-real-time file
+    became available. Times are naive UTC; None when the store reports none.
+
+    Parameters
+    ----------
+    store : AsyncListableStore
+        obspec-conforming store to list (e.g. an obstore store)
+    prefix : str
+        Key prefix to list (bucket-relative)
+    cache : dict[str, list[tuple[str, datetime | None]]] | None, optional
+        Memoization dict keyed by prefix; by default None (no memoization)
+    cacheable : bool, optional
+        Whether the result may be read from or stored in ``cache``, by
+        default True
+    retries : int, optional
+        Times a failed LIST is repeated, by default 2
+
+    Returns
+    -------
+    list[tuple[str, datetime | None]]
+        (object key, last-modified time) pairs
+    """
+    if cache is not None and cacheable and prefix in cache:
+        return cache[prefix]
+    # A LIST stream can fail mid-response; retry it whole a few times
+    for attempt in range(retries + 1):
+        entries = []
+        try:
+            async for chunk in store.list_async(prefix=prefix):
+                for entry in chunk:
+                    modified = entry.get("last_modified")
+                    if modified is not None and modified.tzinfo is not None:
+                        modified = modified.astimezone(timezone.utc).replace(
+                            tzinfo=None
+                        )
+                    entries.append((entry["path"], modified))
+            break
+        except Exception as error:
+            if attempt == retries:
+                raise
+            logger.debug("Retrying LIST of {} after {}", prefix, error)
+            await asyncio.sleep(2**attempt)
+    if cache is not None and cacheable:
+        cache[prefix] = entries
+    return entries
+
+
 def obstore_store_from_url(
     url: str,
     anonymous: bool = True,
