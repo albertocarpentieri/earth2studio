@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   EUMETSAT Meteosat AMVs through WMO WIS2 (building on the WIS2 sources) and GOES-R
   ABI derived motion winds from the NOAA open-data buckets, typed as the GDAS
   satwnd dump.
+- Eval recipe: `load_args_by_member` builds one ensemble from multiple
+  prognostic checkpoints for online scoring.
+- `DWDSynop` reads live SYNOP surface observations from DWD’s German and
+  international BUFR feeds.
+- `DWDSynop` defaults to wide NNJA-style observation frames for `HealDAv2` and
+  supports `layout="long"`.
 - `Pipeline` lead-time reductions per stream, such as weekly means with `LeadWindow`.
 - `earth2studio.run.stored_coords` returns the coordinates a `Pipeline` will store
   for each stream, so a scorer or verification store can be set up before the
@@ -46,6 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   four checkpoints.
 - `NomadsGDASObsConv(dump="gfs")` reads the early-cutoff GFS observation dump, posted
   about 3 h after the cycle time instead of about 6 h for the GDAS dump.
+- `NomadsGDASObsConv(original_event=True)` returns each observation as first ingested
+  (dry-bulb temperature, original quality marks), the convention of
+  `NNJAObsConv(original_event=True)` that `HealDAv2` was trained on. The default
+  (`False`) is unchanged.
+- Scorecard updates: a WeatherNext 2 scorecard, IFS analysis initial conditions, and a
+  restructured docs page.
 
 ### Changed
 
@@ -53,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `WeatherMesh5CWithDA` (analysis plus forecast), and the `da-aida` extra to
   `da-weathermesh5c`, to avoid a naming conflict with another product.
 - Eval recipe online scoring writes statistics on a thread pool for faster writes.
+- Eval recipe window means over lead time move from the `window_mean` runner to
+  `output.lead_window`, applied through `Pipeline` with `LeadWindow` for any runner.
+  Stored variables carry the window in their labels (`t2m:mean:720h`), so sources
+  with native time statistics verify them.
 - HealDA v2 model refresh: `HealDAv2` now loads the new Muon-trained checkpoint by
   default, with improved forecast skill. Hugging Face pinned to a commit; healda moved
   to 0.2.0.
@@ -68,6 +84,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `reduce_statistics` hides its progress bar when there are no reductions to
+  run.
+- TC tracking recipe: the `DetectNodes` commands of all configs search the warm core
+  within 1 degree of the pressure minimum and take the wind within 2 degrees, as in
+  the tropical cyclone example of TempestExtremes (Ullrich et al. 2021); they had 0
+  and 5 degrees. Tracks made with the old values are not comparable with new ones.
+- `CFS_FX_Flux`, `CFS_Reforecast_FX_Flux` and `IFS_ENS_FX` return NaN instead of
+  9999 for masked GRIB points.
+- `ISD` returns the largest cloud fraction across all reported layers and total
+  cover for `tcc`.
+- `CorrelatedSphericalGaussian` draws spatially correlated noise independently
+  for each batched ensemble member.
+- `ISD` preserves leading zeros in station IDs when reading observations.
 - `IBTrACS` matches exact observation times and excludes rows between requested
   tolerance windows.
 - `energy_score` preserves float32 precision above 25 members when the mean is
@@ -108,6 +137,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 ### Dependencies
+
+- The `data` extra now requires `earth2bufr` version 0.1.2 or later.
 
 ## [1.0.0] - 2026-11-18
 
