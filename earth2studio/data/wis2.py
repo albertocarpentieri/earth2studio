@@ -896,7 +896,7 @@ class _WIS2Base(ABC):
         for v in variables:
             if v not in self.LEXICON.VOCAB:
                 raise KeyError(v)
-        wide = _conv_stream_schema(variables, type(self).__name__)
+        wide = self._wide_schema(variables)
         full = self.SCHEMA if self._layout == "long" else wide
         output = resolve_output_schema(full, fields, class_name=type(self).__name__)
         if len(set(output.names)) != len(output):
@@ -987,6 +987,9 @@ class _WIS2Base(ABC):
                             row.get(f"observation_{v}") is not None for v in variables
                         )
                     ]
+                    if "publication_time" in wide.names:
+                        published = _utc(notice["properties"]["pubtime"])
+                        rows = [{**row, "publication_time": published} for row in rows]
                     table = pa.Table.from_pylist(rows, schema=wide)
                     props = notice["properties"]
                     product = (
@@ -1088,6 +1091,10 @@ class _WIS2Base(ABC):
 
         parts = await asyncio.gather(*(chunk(a, b) for a, b in bounds))
         return [notice for part in parts for notice in part]
+
+    def _wide_schema(self, variables: list[str]) -> pa.Schema:
+        """Wide output schema of ``variables``."""
+        return _conv_stream_schema(variables, type(self).__name__)
 
     async def _records(
         self, client: aiohttp.ClientSession, lower: pd.Timestamp, upper: pd.Timestamp

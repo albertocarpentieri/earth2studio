@@ -208,6 +208,7 @@ class NOAAGTSObsConv:
     LEXICON = NOAAGTSObsConvLexicon
     lexicon = NOAAGTSObsConvLexicon
     BASE_URL = "https://wis2node.globaldata.nws.noaa.gov"
+    _SORT_COLUMNS = ["report_time", "station", "type", "pres"]
 
     def __init__(
         self,
@@ -319,7 +320,7 @@ class NOAAGTSObsConv:
         for v in variables:
             if v not in self.LEXICON.VOCAB:
                 raise KeyError(v)
-        schema = _conv_stream_schema(variables, type(self).__name__)
+        schema = self._wide_schema(variables)
         output = resolve_output_schema(
             self.SCHEMA if self._layout == "long" else schema,
             fields,
@@ -383,6 +384,7 @@ class NOAAGTSObsConv:
                 grouped: dict[
                     str, tuple[str, set[tuple[pd.Timestamp, pd.Timestamp]]]
                 ] = {}
+                received: dict[str, pd.Timestamp] = {}
                 loop = asyncio.get_running_loop()
 
                 async def decode(path: str) -> list[dict[str, Any]]:
@@ -391,7 +393,7 @@ class NOAAGTSObsConv:
                             loop.run_in_executor(thread, self._decode, path)
                         )
                     rows, failures = await _drain_work(
-                        loop.run_in_executor(pool, _decode_worker, path)
+                        loop.run_in_executor(pool, _decode_worker, path, type(self))
                     )
                     for message in failures:
                         self._failure(message, ValueError(message))
@@ -413,6 +415,9 @@ class NOAAGTSObsConv:
                             loop.run_in_executor(thread, _digest, path)
                         )
                         intervals = grouped.setdefault(digest, (str(path), set()))[1]
+                        received[digest] = min(
+                            received.get(digest, task.receipt_time), task.receipt_time
+                        )
                         intervals.update(
                             (start, end)
                             for start, end, lower, upper in requests
@@ -438,12 +443,16 @@ class NOAAGTSObsConv:
                         )
 
                 async def select(
-                    path: str, intervals: set[tuple[pd.Timestamp, pd.Timestamp]]
+                    path: str,
+                    intervals: set[tuple[pd.Timestamp, pd.Timestamp]],
+                    receipt: pd.Timestamp,
                 ) -> None:
                     if not intervals:
                         return
                     try:
                         rows = await decode(path)
+                        if "receipt_time" in schema.names:
+                            rows = [{**row, "receipt_time": receipt} for row in rows]
                         table = await _drain_work(
                             loop.run_in_executor(
                                 thread,
@@ -461,12 +470,15 @@ class NOAAGTSObsConv:
                     except Exception as exc:
                         self._failure(f"{path}: {exc}", exc)
 
-                groups = list(grouped.values())
+                groups = [
+                    (path, intervals, received[digest])
+                    for digest, (path, intervals) in grouped.items()
+                ]
                 for start in range(0, len(groups), self.decode_workers):
                     await _gather(
                         [
-                            select(path, intervals)
-                            for path, intervals in groups[
+                            select(path, intervals, receipt)
+                            for path, intervals, receipt in groups[
                                 start : start + self.decode_workers
                             ]
                         ]
@@ -490,7 +502,7 @@ class NOAAGTSObsConv:
             pieces, self._layout, variables, self.SCHEMA, full_schema, self.SOURCE_ID
         )
         frame = frame.drop_duplicates().sort_values(
-            ["report_time", "station", "type", "pres"], na_position="last"
+            self._SORT_COLUMNS, na_position="last"
         )
         table = pa.Table.from_pandas(frame, schema=full_schema, preserve_index=False)
         frame = to_dataframe(table, output, self.SOURCE_ID)
@@ -531,6 +543,7 @@ class NOAAGTSObsConv:
         stamp = _utc(time)
 
         async def probe() -> bool:
+            """Whether any bulletin was received in the window."""
             source = cls(verbose=False)
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=180)
@@ -656,6 +669,11 @@ class NOAAGTSObsConv:
                         return list(records.values())
                 offset += 40 * width
 
+        groups = await _gather([scan(f) for f in self._index_filters()])
+        return list({r["s3_obj"]: r for group in groups for r in group}.values())
+
+    def _index_filters(self) -> list[dict[str, str]]:
+        """Exact property filters of the index queries, one scan each."""
         # NOAA supports exact property filters, not prefix/range predicates.
         # Enumerate conventional IU subtypes instead of downloading satellite pages.
         filters = [{"t1t2": family} for family in ("IS", "IO")]
@@ -664,8 +682,11 @@ class NOAAGTSObsConv:
             for a in "APSDK"
             for b in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         ]
-        groups = await _gather([scan(f) for f in filters])
-        return list({r["s3_obj"]: r for group in groups for r in group}.values())
+        return filters
+
+    def _wide_schema(self, variables: list[str]) -> pa.Schema:
+        """Wide output schema of ``variables``."""
+        return _conv_stream_schema(variables, type(self).__name__)
 
     def _decode(self, path: str | Path) -> list[dict[str, Any]]:
         default_decode_threads()
@@ -722,10 +743,12 @@ def _batches(path: Path) -> list[pa.RecordBatch]:
         return list(bufr.iter_batches(fixed_replication="structural"))
 
 
-def _decode_worker(path: str) -> tuple[list[dict[str, Any]], list[str]]:
+def _decode_worker(
+    path: str, source: type[NOAAGTSObsConv] | None = None
+) -> tuple[list[dict[str, Any]], list[str]]:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", RuntimeWarning)
-        rows = NOAAGTSObsConv(verbose=False)._decode(path)
+        rows = (source or NOAAGTSObsConv)(verbose=False)._decode(path)
     return rows, [str(w.message) for w in caught]
 
 

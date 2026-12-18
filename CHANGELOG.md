@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `WIS2ObsGPSRO` and `NOAAGTSObsGPSRO` read low-latency GPS radio occultation
+  (bending angle and refractivity, BUFR template 3-10-026) from the WIS2 global
+  cache and the NOAA WIS2 node GTS gateway in the NCEP GPS-RO columns, with each
+  profile's `publication_time` or `receipt_time`, for `HealDAv2` analyses before
+  the GDAS dump.
 - `Pipeline` lead-time reductions per stream, such as weekly means with `LeadWindow`.
 - `earth2studio.run.stored_coords` returns the coordinates a `Pipeline` will store
   for each stream, so a scorer or verification store can be set up before the
