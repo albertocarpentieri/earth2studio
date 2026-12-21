@@ -677,6 +677,9 @@ def _subset(
     return rows
 
 
+_DEDUP_COLUMNS = frozenset({"station", "type", "report_time", "time", "pres"})
+
+
 def _deduplicate(
     table: pa.Table, published: np.ndarray, origin: np.ndarray
 ) -> pa.Table:
@@ -1033,7 +1036,9 @@ class _WIS2Base(ABC):
                     published.append(np.full(rows, result[2].value, dtype=np.int64))
                     product = products.setdefault(result[3], len(products))
                     origins.append(np.full(rows, product, dtype=np.int64))
-        if pieces:
+        # Report-level de-duplication of gateway copies applies to the conventional
+        # report schema; other families (GPS-RO, AMVs) de-duplicate in their sources
+        if pieces and _DEDUP_COLUMNS.issubset(pieces[0][1].schema.names):
             table = _deduplicate(
                 pa.concat_tables([table for _, table in pieces]),
                 np.concatenate(published),
